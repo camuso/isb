@@ -5352,27 +5352,30 @@ def _view_markers_delta_patch(output_dir, commit_hash):
 def _view_resolution_review(output_dir, commit_hash, report_path=None):
     """Open the net-backport view for conflict review.
 
-    Default (clearest for backport developers):
-      - Left:  HEAD → resolved  (clean merges + resolutions that
-        changed RHEL; excludes pre-existing upstream drift)
-      - Right: markers → resolved  (conflict-site edits only)
+    Always prefer side-by-side when both patch files exist:
+      - Left:  HEAD → resolved  (net pick; may be an empty stub
+        explaining that RHEL matched HEAD)
+      - Right: markers → resolved  (conflict-site edits)
 
-    If HEAD delta is empty, open markers → resolved alone.
     Full upstream-vs-resolved stays on review key ``u``.
     """
     head_patch = None
     markers_patch = None
     if output_dir and commit_hash:
         cand = _rhel_delta_patch_path(output_dir, commit_hash)
-        if _patch_has_diff_body(cand):
+        if cand and os.path.isfile(cand):
             head_patch = cand
         cand = _markers_delta_patch_path(output_dir, commit_hash)
-        if _patch_has_diff_body(cand):
+        if cand and os.path.isfile(cand):
             markers_patch = cand
 
     if head_patch and markers_patch:
-        info("  Side-by-side: left=HEAD→resolved (net pick), "
-             "right=markers→resolved (conflict edits)")
+        if _patch_has_diff_body(head_patch):
+            info("  Side-by-side: left=HEAD→resolved (net pick), "
+                 "right=markers→resolved (conflict edits)")
+        else:
+            info("  Side-by-side: left=HEAD→resolved (empty — kept "
+                 "prior RHEL), right=markers→resolved")
         _run_side_by_side_viewer(
             head_patch, markers_patch,
             "1-HEAD-vs-resolved",
@@ -5380,23 +5383,19 @@ def _view_resolution_review(output_dir, commit_hash, report_path=None):
             cleanup_dir=None,
         )
         return
-    if head_patch:
+    if head_patch and _patch_has_diff_body(head_patch):
         info("  Opening HEAD→resolved (net cherry-pick effect)")
         _open_readonly_in_editor(
             head_patch, "RHEL delta (HEAD vs resolved)")
         return
-    if markers_patch:
-        info("  HEAD unchanged — opening markers→resolved "
-             "(conflict edits only)")
+    if markers_patch and _patch_has_diff_body(markers_patch):
+        info("  Opening markers→resolved (conflict edits)")
         _open_readonly_in_editor(
             markers_patch, "conflict edit (markers → resolved)")
         return
-    # Last resort: empty stubs or archaeology upstream patch
-    if output_dir and commit_hash:
-        cand = _rhel_delta_patch_path(output_dir, commit_hash)
-        if os.path.isfile(cand):
-            _open_readonly_in_editor(cand, "RHEL delta (empty)")
-            return
+    if head_patch:
+        _open_readonly_in_editor(head_patch, "RHEL delta")
+        return
     if report_path and os.path.isfile(report_path):
         _open_readonly_in_editor(report_path, "conflict report")
         return

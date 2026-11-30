@@ -93,11 +93,11 @@ RHEL-compliant commit messages suitable for merge requests.
   (or `C` from Parameters / session, or when prompted by `isb new`).
   Config menu `v` toggles **View resolutions** (on/off). When on,
   every in-scope conflict resolution auto-opens the **net pick**
-  view: HEAD→resolved (clean merges + fixes that changed RHEL) side-
-  by-side with markers→resolved (conflict-site edits). If HEAD was
-  unchanged, only markers→resolved is shown. Full-file upstream vs
-  resolved drift stays on review `u`. Conflicted files are
-  snapshotted for Redo. Review: Accept, Edit, Redo, Skip;
+  view side-by-side: HEAD→resolved (clean merges + fixes that
+  changed RHEL; left pane may be an empty stub if RHEL matched
+  HEAD) and markers→resolved (conflict-site edits). Full-file
+  upstream vs resolved drift stays on review `u`. Conflicted files
+  are snapshotted for Redo. Review: Accept, Edit, Redo, Skip;
   `v`/`h`/`m`/`u`/`f`/`r`. Backport progress is `isb progress`.
 - **Resumable** : interrupted runs save progress and resume with
   `isb continue` (or plain `isb`). On resume — and after `isb reset` /
