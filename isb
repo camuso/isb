@@ -611,11 +611,14 @@ class Spinner:
 
     Call ``progress()`` to update the live suffix (redrawn with the
     spinner; not erased).  Call ``note()`` for a sticky milestone on
-    the line above.  Existing ``with Spinner("…"):`` call sites keep
+    the line above.  Nested ``with Spinner(...):`` pauses the outer
+    spinner until the inner one exits.  Existing call sites keep
     working unchanged.
     """
     _FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
     _INTERVAL = 0.08
+    _stack = []
+    _stack_lock = threading.Lock()
 
     def __init__(self, message):
         self._message = message
@@ -657,6 +660,11 @@ class Spinner:
             print(f"\r{text}{' ' * pad}", end="", flush=True)
             self._last_len = len(text)
 
+    def _clear_line(self):
+        if self._last_len:
+            print(f"\r{' ' * self._last_len}\r", end="", flush=True)
+            self._last_len = 0
+
     def progress(self, text):
         """Update the live same-line progress suffix (thread-safe)."""
         with self._lock:
@@ -677,20 +685,48 @@ class Spinner:
             i += 1
             self._stop.wait(self._INTERVAL)
 
-    def __enter__(self):
-        self._t0 = time.monotonic()
+    def _start_thread(self):
+        self._stop = threading.Event()
         self._thread = threading.Thread(target=self._spin, daemon=True)
         self._thread.start()
-        return self
 
-    def __exit__(self, exc_type, *exc):
+    def _stop_thread(self):
         self._stop.set()
         if self._thread is not None:
             self._thread.join()
+            self._thread = None
+
+    def _pause(self):
+        """Stop animating so a nested Spinner owns the status line."""
+        self._stop_thread()
+        self._clear_line()
+
+    def _resume(self):
+        """Resume after a nested Spinner exits."""
+        if self._t0 is None:
+            return
+        self._start_thread()
+
+    def __enter__(self):
+        with Spinner._stack_lock:
+            if Spinner._stack:
+                Spinner._stack[-1]._pause()
+            Spinner._stack.append(self)
+        self._t0 = time.monotonic()
+        self._start_thread()
+        return self
+
+    def __exit__(self, exc_type, *exc):
+        self._stop_thread()
         glyph = "✓" if exc_type is None else "✗"
         color = STA if exc_type is None else WRN
         # Final line keeps elapsed (+ progress) so the user sees duration.
         self._paint(f"{color}{self._line(glyph)}{OFF}", final=True)
+        with Spinner._stack_lock:
+            if Spinner._stack and Spinner._stack[-1] is self:
+                Spinner._stack.pop()
+            if Spinner._stack:
+                Spinner._stack[-1]._resume()
 
 
 class Progress:
@@ -3441,8 +3477,9 @@ def seek_fixes_for_keep(keep, omit, upstream_repo, rhel_repo, scope_paths,
     Uses **one** upstream ``git log --grep='^Fixes:'`` since the oldest
     KEEP commit date, then matches Fixes: trailers against KEEP hashes.
     Out-of-scope (or in-scope-but-not-in-file) hits go to *omit* for
-    Omitted-fix / patchreview.  In-scope hits append to *keep* only
-    when *update_keep* is True.
+    Omitted-fix / patchreview — intentionally, so reviewers see why a
+    Fixes: of KEEP was considered and why it was not backported.
+    In-scope hits append to *keep* only when *update_keep* is True.
 
     Returns updated (keep, omit).
     """
@@ -3545,16 +3582,22 @@ def seek_fixes_for_keep(keep, omit, upstream_repo, rhel_repo, scope_paths,
             elif in_scope and not update_keep:
                 entry = (
                     fh, fsubj,
-                    f"Fixes: {kh[:12]}; in-scope but not in "
-                    f"KEEP file (left omitted)",
+                    f"Listed because its Fixes: trailer cites KEEP "
+                    f"commit {kh[:12]} ({ksubj}). In-scope but not "
+                    f"in the KEEP file (left omitted)",
                 )
                 added_omit.append(entry)
                 omit.append(entry)
             else:
+                # Intentional: out-of-scope Fixes: of KEEP still go
+                # into Omitted-fixes so patchreview does not report
+                # them as Missing Fix — say that in plain language.
                 entry = (
                     fh, fsubj,
-                    f"Fixes: {kh[:12]}; out of scope "
-                    f"(does not touch {scope_label})",
+                    f"Listed because its Fixes: trailer cites KEEP "
+                    f"commit {kh[:12]} ({ksubj}); recorded here so "
+                    f"patchreview does not flag a Missing Fix. Not "
+                    f"backported — does not touch {scope_label}",
                 )
                 added_omit.append(entry)
                 omit.append(entry)
@@ -4456,7 +4499,9 @@ def _nonfunctional_skip_notes(conflict_notes, had_conflict, upstream_cls,
                               staged_cls=None):
     """Build omit notes when a commit is inapplicable after apply.
 
-    notes[0] is the Omitted-fixes reason line.
+    notes[0] is the short category; later entries may be AI conflict /
+    build-fix summaries.  ``_omit_reason_from_notes`` composes them
+    into the Omitted-fix explanation.
     """
     uf = upstream_cls.get("functional", 0) if upstream_cls else 0
     nf = (staged_cls or {}).get("nonfunctional", 0)
@@ -4473,21 +4518,176 @@ def _nonfunctional_skip_notes(conflict_notes, had_conflict, upstream_cls,
             f"upstream had {uf} functional line(s))"
         )
     notes = [primary]
-    if had_conflict or uf > 0:
-        notes.append(
-            "functional upstream hunks were already present on RHEL "
-            "or unmergeable due to omitted prerequisites / divergence"
-        )
+    # Prefer AI / conflict detail over boilerplate filler so
+    # Omitted-fixes can explain *what* happened on RHEL.
+    detail = []
     for n in conflict_notes or []:
         n = (n or "").strip()
         if not n:
             continue
         if n.startswith("already present") or n.startswith("no functional"):
             continue
-        if len(notes) >= 5:
-            break
-        notes.append(n)
+        detail.append(n)
+    if not detail and (had_conflict or uf > 0):
+        notes.append(
+            "functional upstream hunks were already present on RHEL "
+            "or unmergeable due to omitted prerequisites / divergence"
+        )
+    notes.extend(detail[:8])
     return notes
+
+
+_OMIT_REASON_BOILERPLATE_PREFIXES = (
+    "functional applicability checked",
+    "functional upstream hunks were already",
+    "already present on RHEL or unmergeable",
+)
+
+# Conflicts:-stanza noise that must not pollute Omitted-fix reasons.
+_OMIT_REASON_NOISE_RE = re.compile(
+    r"^(dropped [\w, ]+ hunks|"
+    r"remaining out-of-scope|"
+    r"Limited to |"
+    r"\d+ in-scope file\(s\) removed|"
+    r".*: new upstream file, included|"
+    r".*: removed duplicate )",
+    re.I,
+)
+
+
+def _humanize_ai_omit_note(note):
+    """Normalize an AI conflict/build-fix note for Omitted-fix text."""
+    n = (note or "").strip()
+    if not n:
+        return ""
+    # Drop "AI build-fix (N attempt(s)): " wrapper (parens may nest)
+    n = re.sub(r"^AI build-fix\b[^:]*:\s*", "", n, flags=re.I).strip()
+    # Flatten markdown bold and agent "Summary:" labels
+    n = re.sub(r"\*\*([^*]+)\*\*", r"\1", n)
+    n = re.sub(r"^Summary:\s*", "", n, flags=re.I).strip()
+    if n.upper().startswith("OMIT:"):
+        n = n.split(":", 1)[1].strip()
+    if n.lower().startswith("ai fix:"):
+        n = n.split(":", 1)[1].strip()
+    return f"AI fix: {n}"
+
+
+def _omit_reason_from_notes(notes, prefer_files=None):
+    """Compose a human-readable Omitted-fix reason from skip notes.
+
+    Prefer a cleaned AI diagnosis (``AI fix: …``) when present.  Drop
+    Conflicts:-style scope-drop noise and the generic ``already
+    present…`` category when the AI text already explains why the
+    commit cannot land on this RHEL tree.
+
+    When several AI notes exist (current-commit undo + residual fixes
+    to earlier commits), prefer the first note that names a file in
+    *prefer_files* (the omitted commit's paths); otherwise the first
+    AI note chronologically.
+    """
+    cleaned = []
+    for n in notes or []:
+        n = (n or "").strip()
+        if not n or n == "skipped by user":
+            continue
+        if any(n.startswith(p) for p in _OMIT_REASON_BOILERPLATE_PREFIXES):
+            continue
+        if _OMIT_REASON_NOISE_RE.match(n):
+            continue
+        cleaned.append(n)
+    if not cleaned:
+        # Fall back to the first non-empty original note
+        for n in notes or []:
+            n = (n or "").strip()
+            if n and n != "skipped by user":
+                return n
+        return "omitted"
+
+    ai_notes = []
+    other = []
+    for n in cleaned:
+        if (n.lower().startswith("ai fix:")
+                or n.lower().startswith("ai build-fix")
+                or n.upper().startswith("OMIT:")):
+            ai_notes.append(_humanize_ai_omit_note(n))
+        elif re.match(r"^[\w./-]+:\s+\S", n) and "Fixes:" not in n:
+            # Per-file conflict AI line — treat as diagnosis
+            ai_notes.append(_humanize_ai_omit_note(n))
+        else:
+            other.append(n)
+
+    if ai_notes:
+        if prefer_files:
+            bases = {os.path.basename(f) for f in prefer_files if f}
+            paths = set(prefer_files)
+            for n in ai_notes:
+                if any(p in n for p in paths) or any(b in n for b in bases):
+                    return n
+        return ai_notes[0]
+    return "; ".join(other)
+
+
+def _abandon_cherry_pick_preserving_residuals(
+        rhel_repo, commit_hash, upstream_repo, scope_paths=None,
+        exclude_paths=None):
+    """Drop a ``--no-commit`` cherry-pick but keep fixes to prior commits.
+
+    HEAD is still the previous commit.  AI build-fix may have repaired
+    already-committed files (e.g. ``trace_call__`` left by an earlier
+    KEEP commit) while the current commit is being omitted.  Those
+    residual edits are amended into HEAD before the cherry-pick is
+    discarded — a plain ``reset --hard`` would throw them away and
+    leave later builds broken.
+    """
+    up_files = set(_upstream_commit_files(
+        commit_hash, upstream_repo, scope_paths, exclude_paths,
+    ) or [])
+    r = git("diff --name-only HEAD", cwd=rhel_repo, check=False)
+    changed = [f for f in r.stdout.strip().split("\n") if f]
+    residual = [f for f in changed if f not in up_files]
+
+    if not residual:
+        git("reset --hard HEAD", cwd=rhel_repo, check=False)
+        return []
+
+    saved = {}
+    for f in residual:
+        path = os.path.join(rhel_repo, f)
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                saved[f] = fh.read()
+        elif not os.path.exists(path):
+            saved[f] = None  # deleted in worktree
+
+    git("reset --hard HEAD", cwd=rhel_repo, check=False)
+
+    restored = []
+    for f, content in saved.items():
+        path = os.path.join(rhel_repo, f)
+        if content is None:
+            if os.path.exists(path):
+                git(f"rm -f -- {shlex.quote(f)}",
+                    cwd=rhel_repo, check=False)
+                restored.append(f)
+            continue
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(content)
+        git(f"add -- {shlex.quote(f)}", cwd=rhel_repo, check=False)
+        restored.append(f)
+
+    staged = git("diff --cached --name-only",
+                 cwd=rhel_repo, check=False).stdout.strip()
+    if staged:
+        info("  Preserving AI residual fix(es) on prior commit: "
+             + ", ".join(restored))
+        git("commit --amend --no-edit", cwd=rhel_repo, check=False)
+        return restored
+
+    git("reset --hard HEAD", cwd=rhel_repo, check=False)
+    return []
 
 
 def _inapplicable_after_apply(rhel_repo, commit_hash, upstream_repo,
@@ -7385,19 +7585,21 @@ then run git add on the resolved files.
     else:
         estimate = "~30 seconds"
 
-    status(f"  Cursor AI Rule resolving {n_files} file(s), "
-           f"{total_markers} conflict region(s) ({estimate}) ...")
-
     model = _select_model(task="analysis")
     try:
-        result = Agent.prompt(
-            prompt,
-            AgentOptions(
-                api_key=_get_api_key(),
-                model=model,
-                local=LocalAgentOptions(cwd=rhel_repo),
-            ),
-        )
+        with Spinner(
+                f"Cursor AI Rule resolving {n_files} file(s), "
+                f"{total_markers} conflict region(s)"
+        ) as sp:
+            sp.progress(estimate)
+            result = Agent.prompt(
+                prompt,
+                AgentOptions(
+                    api_key=_get_api_key(),
+                    model=model,
+                    local=LocalAgentOptions(cwd=rhel_repo),
+                ),
+            )
         _note_ai_model(model)
     except Exception as e:
         warn(f"  Cursor AI Rule failed: {e}")
@@ -8606,9 +8808,10 @@ def _ai_fix_build(build_output, rhel_repo, commit_hash, subject,
     """Use the Cursor SDK agent to attempt an AI-driven build fix.
 
     Spawns a local Cursor agent that can read and edit files in the repo.
-    The agent analyses the compiler errors and edits the failing source
-    files.  The caller is responsible for staging, amending, and
-    rebuilding.
+    The agent analyses the compiler errors and edits failing sources.
+    Failures may be from the current cherry-pick *or* leftovers from
+    earlier commits already on HEAD — fix both.  isb decides whether to
+    omit the current commit after the tree builds (inapplicable check).
 
     Returns:
         (True, note)  if the agent edited at least one file
@@ -8640,12 +8843,19 @@ INSTRUCTIONS:
 1. Read the failing source file(s) mentioned in the errors above.
 2. Diagnose the root cause (missing API, changed function signature,
    removed struct field, missing include, RHEL-specific difference, etc.).
-3. Apply the MINIMUM fix needed to make the build pass.  Prefer
-   RHEL-compatible equivalents of upstream APIs.  Do NOT rewrite large
+3. Apply the MINIMUM fix needed to make the build pass. Prefer
+   RHEL-compatible equivalents of upstream APIs. Do NOT rewrite large
    sections of code.
-4. Do NOT run any shell commands.  Do NOT run make or build anything.
+   - If the failure is from the current upstream commit and cannot land
+     on this RHEL tree (e.g. a new #include that does not exist here),
+     undo just that incompatible part so the tree builds. isb will
+     decide whether to omit the commit afterward.
+   - Build failures may also come from earlier commits already on HEAD
+     — fix those too with the same minimum-edit rule.
+4. Do NOT run any shell commands. Do NOT run make or build anything.
    Only edit the source files that need fixing.
-5. After editing, write a one-line summary of what you changed and why.
+5. After editing, write a one-line summary of what you changed and why
+   (no markdown).
 """
 
     model = _select_model(task="fix")
@@ -8844,7 +9054,8 @@ def _infer_resolved_by(conflict_notes, conflict_policy, inscope_conflicted):
     """
     text = "\n".join(conflict_notes or [])
     # Prefer explicit AI engine evidence in notes
-    if "Cursor AI Rule" in text or "AI build-fix" in text:
+    if ("Cursor AI Rule" in text or "AI build-fix" in text
+            or "AI fix:" in text):
         return _resolved_by_for_ai_provider()
     # Interactive patchpal → Assisted-by, not Resolved-by (unless isb
     # also authored automated notes such as OOS scoping / config).
@@ -9016,7 +9227,10 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
         resolver_engine = None
 
         if had_conflict and not _skip_resolve:
-            if conflict_policy in ("patchpal", "edit", "ai"):
+            # patchpal/edit take over the TTY after analysis — keep a
+            # static phase line there.  ai/abort block for a long time
+            # (Cursor agent, treewide OOS walk); always show a spinner.
+            if conflict_policy in ("patchpal", "edit"):
                 status("  Resolving conflicts ...")
                 conflict_notes, oos_conflict_count, inscope_conflicted = \
                     resolve_conflicts(
@@ -9419,11 +9633,13 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                 toolbox_name, subsystem, omit_list,
                 output_dir, applied_count, total_count,
             )
+            last_ai_build_note = ""
             if fixed:
                 status(f"  Auto-fixed: {fix_note}")
-                # Build fixes belong under Conflicts: only when this
-                # cherry-pick actually conflicted with upstream.
-                if had_conflict:
+                # Always keep the fix text for Omitted-fix if a later
+                # inapplicable check omits; Conflicts: only emits when
+                # had_conflict (cleared below for clean applies).
+                if fix_note:
                     conflict_notes.append(fix_note)
             elif _is_infra_build_failure(build_output):
                 if "BUILD PREP FAILED" in (build_output or ""):
@@ -9434,7 +9650,13 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                          "path/mount issue, not a source error — "
                          "skipping AI fix.")
             elif ailog:
-                # AI iterative build-fix loop
+                # AI iterative build-fix loop.  Do not bail early on
+                # "cannot backport" — keep applying minimum fixes
+                # (including undoing the current commit's incompatible
+                # bits *and* repairing leftovers from earlier KEEP
+                # commits).  isb omits via the inapplicable check once
+                # the tree builds, preserving residual prior-commit
+                # fixes across reset.
                 ai_fix_ok = False
                 for attempt in range(1, AI_FIX_MAX_RETRIES + 1):
                     info(f"  AI build-fix attempt {attempt}/"
@@ -9449,6 +9671,15 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                         break
 
                     info(f"  AI fix: {ai_note}")
+                    if ai_note:
+                        last_ai_build_note = ai_note
+                        # Record every diagnosis (not only the attempt
+                        # that finally builds) so Omitted-fix can
+                        # explain the current commit, not only a
+                        # residual fix from a later attempt.
+                        conflict_notes.append(
+                            _humanize_ai_omit_note(ai_note)
+                        )
                     # Stage only — cherry_pick_commit has not created this
                     # commit yet (cherry-pick --no-commit).  Amending here
                     # would fold the fix into the previous HEAD and leave
@@ -9476,11 +9707,7 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                         status(f"  AI build-fix succeeded on "
                                f"attempt {attempt}.")
                         if had_conflict:
-                            conflict_notes.append(
-                                f"AI build-fix ({attempt} attempt(s)): "
-                                f"{ai_note}"
-                            )
-                            # Conflicts stanza records the AI fix — tag it.
+                            # Conflicts stanza records the AI fix.
                             resolver_engine = resolver_engine or "ai"
                             if not resolved_by:
                                 resolved_by = (
@@ -9492,6 +9719,24 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                              f"attempt {attempt}.")
 
                 if ai_fix_ok:
+                    # If the "fix" undid the upstream functional
+                    # change, omit now with the AI explanation rather
+                    # than keeping a no-op backport — but keep AI
+                    # repairs to already-committed prior files.
+                    skip_notes, _, _ = _inapplicable_after_apply(
+                        rhel_repo, commit_hash, upstream_repo,
+                        scope_paths, had_conflict, conflict_notes,
+                        exclude_paths=exclude_paths,
+                    )
+                    if skip_notes:
+                        warn(f"  AI fix left no upstream functional "
+                             f"change — omitting {commit_hash[:12]}.")
+                        _abandon_cherry_pick_preserving_residuals(
+                            rhel_repo, commit_hash, upstream_repo,
+                            scope_paths, exclude_paths,
+                        )
+                        _cherrypick_repo = None
+                        return "skip", skip_notes
                     pass  # fall through to commit
                 else:
                     if not build_ok:
@@ -9520,10 +9765,19 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                     ch = _getch()
                     if ch in ('s', 'S'):
                         print("skip")
-                        git("reset --hard HEAD",
-                            cwd=rhel_repo, check=False)
+                        _abandon_cherry_pick_preserving_residuals(
+                            rhel_repo, commit_hash, upstream_repo,
+                            scope_paths, exclude_paths,
+                        )
                         warn(f"  Skipped {commit_hash[:12]}")
-                        return "skip", _user_skip_notes("build failed")
+                        if last_ai_build_note:
+                            suggested = (
+                                f"{last_ai_build_note}; build failed "
+                                f"after AI fix attempt(s)"
+                            )
+                        else:
+                            suggested = "build failed"
+                        return "skip", _user_skip_notes(suggested)
                     elif ch in ('f', 'F'):
                         print("fix")
                         if conflict_policy == "abort":
@@ -9600,7 +9854,10 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
     if skip_notes:
         warn(f"  Inapplicable {commit_hash[:12]} after build/fix — "
              f"omitting (already present or unmergeable).")
-        git("reset --hard HEAD", cwd=rhel_repo, check=False)
+        _abandon_cherry_pick_preserving_residuals(
+            rhel_repo, commit_hash, upstream_repo,
+            scope_paths, exclude_paths,
+        )
         _cherrypick_repo = None
         return "skip", skip_notes
 
@@ -10053,9 +10310,10 @@ def _prompt_omit_reason(commit_hash, subject, suggested=""):
             reason = body
         else:
             reason = "skipped by user"
-    # Keep omit_commits.txt lines manageable
-    if len(reason) > 200:
-        reason = reason[:197] + "..."
+    # Soft cap only — AI conflict / build-fix summaries need room
+    # in Omitted-fixes (wrapped to 70 cols there).
+    if len(reason) > 2000:
+        reason = reason[:1997] + "..."
     return reason
 
 
@@ -10854,20 +11112,20 @@ def regen_patches(rhel_repo, output_dir, base_commit,
 # Phase 5: output generation
 # ---------------------------------------------------------------------------
 
-def _format_omitted_fix_entry(commit_hash, subject, reason, width=70):
+def _format_omitted_fix_entry(commit_hash, subject, reason, width=80):
     """Format one Omitted-fix block for Omitted-fixes / MR text.
 
     Summary line is unrestricted; explanation lines wrap to *width*
-    and hang-indent under the summary text::
+    (80) with a short fixed indent under ``Omitted-fix:``::
 
         Omitted-fix: <12-char>: summary line
-                               indented explanation...
+                     indented explanation wrapping at eighty columns...
     """
     short = (commit_hash or "")[:12]
     subj = (subject or "").strip() or short
     header = f"Omitted-fix: {short}: {subj}"
-    # Hang under the summary (after "Omitted-fix: <hash>: ")
-    indent = " " * len(f"Omitted-fix: {short}: ")
+    # Match Omitted-fixes.proposed: indent under "Omitted-fix: "
+    indent = " " * len("Omitted-fix: ")
     lines = [header]
     body = (reason or "").strip()
     if body:
@@ -12104,16 +12362,24 @@ def main():
 
             if result == "skip":
                 notes = notes or []
+                prefer = _upstream_commit_files(
+                    h, upstream_repo, scope_paths,
+                    exclude_paths=args.exclude or None,
+                )
                 if notes and notes[0] == "skipped by user":
                     # Interactive skip — always prompt for the omit reason
-                    suggested = notes[1] if len(notes) > 1 else ""
+                    suggested = _omit_reason_from_notes(
+                        notes[1:], prefer_files=prefer,
+                    ) if len(notes) > 1 else ""
                     reason = _prompt_omit_reason(h, subj, suggested)
                     _record_user_skip(output_dir, h)
                 elif notes:
-                    # Automatic isb/AI omit — notes[0] is the reason
-                    reason = notes[0]
-                    if len(reason) > 200:
-                        reason = reason[:197] + "..."
+                    # Automatic isb/AI omit — prefer AI diagnosis of
+                    # *this* commit's files over residual prior-commit
+                    # build fixes recorded in the same note list.
+                    reason = _omit_reason_from_notes(
+                        notes, prefer_files=prefer,
+                    )
                 else:
                     reason = "skipped (no in-scope changes)"
                 omit.append((h, subj, reason))

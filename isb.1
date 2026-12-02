@@ -135,12 +135,13 @@ quit).
 then seeks upstream commits that
 .B Fixes:
 a KEEP hash.
-Out\-of\-scope dependents are added to OMIT (and later
+Out\-of\-scope dependents are still considered (so patchreview does not
+report Missing Fix) and are added to OMIT (and later
 .I Omitted\-fixes
 /
 .BR Omitted\-fix:
-in the MR description) so tools like patchreview treat them as
-intentionally omitted.
+in the MR description) with an explanation that they were sought as a
+Fixes: dependent of KEEP and omitted as out of scope.
 In\-scope dependents missing from Phase\ 2 are added to KEEP.
 Before resolving conflicts,
 .B isb
@@ -159,7 +160,14 @@ Such omits are recorded in
 .I Omitted\-fixes
 with
 .BR Omitted\-fix:
-in the MR description.
+in the MR description (explanation wrapped at 80 columns).
+AI build\-fix keeps applying minimum fixes (including undoing the
+current commit's incompatible bits and repairing leftovers from
+earlier KEEP commits).  When the tree builds with no upstream
+functional change left, isb omits with an
+.B AI fix:
+explanation and amends residual prior\-commit repairs into HEAD so a
+plain reset does not re\-break the series.
 The pre\-resolve missing\-prerequisite gate and post\-conflict AI
 analysis both recommend SKIP when several prerequisites are missing
 or hunks are kept\-as\-RHEL / dropped.

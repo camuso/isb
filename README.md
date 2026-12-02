@@ -39,17 +39,26 @@ RHEL-compliant commit messages suitable for merge requests.
   comment-only backport.
 - **Fixes: seek** : after KEEP/OMIT classification, isb searches upstream
   for commits that `Fixes:` a KEEP hash (same idea as patchreview).
-  Out-of-scope dependents go into `Omitted-fixes` and the MR
-  description as `Omitted-fix: <12-char>: summary` plus a ≤70-col
-  indented explanation, so they are not reported as missing.
-  In-scope dependents that Phase 2 missed are added to KEEP.
+  Out-of-scope dependents are still listed in `Omitted-fixes` / the MR
+  (so patchreview does not report Missing Fix) as
+  `Omitted-fix: <12-char>: summary` plus a ≤80-col explanation:
+  “Listed because its Fixes: trailer cites KEEP commit …; recorded
+  here so patchreview does not flag a Missing Fix. Not backported —
+  does not touch \<subsystem\>.” In-scope dependents that Phase 2
+  missed are added to KEEP.
 - **Inapplicable omit** : before resolving conflicts, isb compares
   upstream functional +/- lines to RHEL ours/HEAD (and any clean staged
   merge). If nothing can land (no matching preimage, or additions
   already present), it omits to `Omitted-fixes` without calling AI/edit.
   The same check runs again after apply/resolve and after build for
   residual comment-only diffs. Unrelated AI/build-fix edits outside
-  upstream-touched files do not keep the commit.
+  upstream-touched files do not keep the commit. AI build-fix keeps
+  applying minimum fixes (including undoing the current commit's
+  incompatible bits *and* repairing leftovers from earlier KEEP
+  commits); once the tree builds with no upstream functional change
+  left, isb omits with a clean `AI fix: …` explanation and amends any
+  residual prior-commit repairs into HEAD so they are not lost on
+  reset.
 - **Skip recommendation** : the pre-resolve missing-prereq gate and
   post-conflict AI analysis both recommend SKIP when many prerequisites
   are missing or hunks are kept-as-RHEL / dropped. The heuristic always
