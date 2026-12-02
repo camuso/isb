@@ -8246,10 +8246,12 @@ _MODPOST_NOISE_RE = re.compile(
 
 
 def _ensure_module_build_ready(rhel_repo, toolbox_name):
-    """Install host-arch .config and run modules_prepare if needed.
+    """Install dist-configs host-arch .config and modules_prepare if needed.
 
-    Post-conflict ``make M=`` without this hits missing arch headers
-    (``fatal error: asm/compiler.h``) and never typechecks the subsystem.
+    Always uses the arch-specific kernel-*.config from ``make dist-configs``
+    (never olddefconfig).  A stale/hand-edited .config makes
+    ``make prepare`` → syncconfig prompt for NEW symbols on a pipe and
+    hang.
 
     Returns (ok, log).  ok is False when .config cannot be installed.
     """
@@ -8257,69 +8259,74 @@ def _ensure_module_build_ready(rhel_repo, toolbox_name):
     cfg_dest = os.path.join(rhel_repo, ".config")
     auto_conf = os.path.join(rhel_repo, "include", "config", "auto.conf")
 
-    if not os.path.isfile(cfg_dest):
+    cfg = _host_arch_config_path(rhel_repo)
+    dist_rc = None
+    dist_log = ""
+    if not cfg and toolbox_name:
+        info("  build prep: host-arch config missing — "
+             "running make dist-configs ...")
+        _invalidate_dist_configs_stamp(rhel_repo)
+        cmd, cwd = _toolbox_cmd(
+            toolbox_name, "make dist-configs", rhel_repo)
+        dist_rc, out, err = run_quiet(cmd, cwd=cwd)
+        dist_log = out + err
+        log.append(dist_log)
+        if dist_rc == 0:
+            stamp = os.path.join(rhel_repo, DIST_CONFIGS_STAMP)
+            with open(stamp, "w") as fh:
+                fh.write(
+                    (_config_source_hash(rhel_repo) or "unknown")
+                    + "\n"
+                )
         cfg = _host_arch_config_path(rhel_repo)
-        dist_rc = None
-        dist_log = ""
-        if not cfg and toolbox_name:
-            # Rare: configs wiped after Phase 1 / cache reuse. Soft
-            # regenerate without dying the whole session.
-            info("  build prep: host-arch config missing — "
-                 "running make dist-configs ...")
-            _invalidate_dist_configs_stamp(rhel_repo)
-            cmd, cwd = _toolbox_cmd(
-                toolbox_name, "make dist-configs", rhel_repo)
-            dist_rc, out, err = run_quiet(cmd, cwd=cwd)
-            dist_log = out + err
-            log.append(dist_log)
-            if dist_rc == 0:
-                stamp = os.path.join(rhel_repo, DIST_CONFIGS_STAMP)
-                with open(stamp, "w") as fh:
-                    fh.write(
-                        (_config_source_hash(rhel_repo) or "unknown")
-                        + "\n"
-                    )
-            cfg = _host_arch_config_path(rhel_repo)
-        if not cfg:
-            report = _build_prep_config_failure_report(
-                rhel_repo, toolbox_name,
-                dist_rc=dist_rc, dist_log=dist_log,
-            )
-            warn("  " + report.splitlines()[0])
-            for ln in report.splitlines()[1:]:
-                if ln:
-                    warn(f"  {ln}")
-                else:
-                    print()
-            return False, report if report.endswith("\n") else report + "\n"
-        try:
-            shutil.copy2(cfg, cfg_dest)
-            info(f"  build prep: installed "
-                 f"{os.path.relpath(cfg, rhel_repo)} → .config")
-        except OSError as e:
-            report = (
-                "BUILD PREP FAILED: could not install .config\n"
-                f"  source: {cfg}\n"
-                f"  dest:   {cfg_dest}\n"
-                f"  error:  {e}\n"
-                "\n"
-                "How to remedy\n"
-                "  Fix permissions or copy manually:\n"
-                f"    cp {shlex.quote(cfg)} {shlex.quote(cfg_dest)}\n"
-                "  then re-run isb continue.\n"
-            )
-            for ln in report.splitlines():
-                if ln:
-                    warn(f"  {ln}")
-                else:
-                    print()
-            return False, report
+    if not cfg:
+        report = _build_prep_config_failure_report(
+            rhel_repo, toolbox_name,
+            dist_rc=dist_rc, dist_log=dist_log,
+        )
+        warn("  " + report.splitlines()[0])
+        for ln in report.splitlines()[1:]:
+            if ln:
+                warn(f"  {ln}")
+            else:
+                print()
+        return False, report if report.endswith("\n") else report + "\n"
+    try:
+        shutil.copy2(cfg, cfg_dest)
+        info(f"  build prep: installed "
+             f"{os.path.relpath(cfg, rhel_repo)} → .config")
+    except OSError as e:
+        report = (
+            "BUILD PREP FAILED: could not install .config\n"
+            f"  source: {cfg}\n"
+            f"  dest:   {cfg_dest}\n"
+            f"  error:  {e}\n"
+            "\n"
+            "How to remedy\n"
+            "  Fix permissions or copy manually:\n"
+            f"    cp {shlex.quote(cfg)} {shlex.quote(cfg_dest)}\n"
+            "  then re-run isb continue.\n"
+        )
+        for ln in report.splitlines():
+            if ln:
+                warn(f"  {ln}")
+            else:
+                print()
+        return False, report
 
-    # include/asm is a symlink created by prepare; without it, compiles
-    # die with "fatal error: asm/compiler.h" and never typecheck sources.
+    # Prep readiness: older trees expose include/asm; current RHEL
+    # trees use include/generated/autoconf.h + scripts/module.lds from
+    # modules_prepare (no include/asm symlink).  Requiring only asm
+    # forced prepare on every c10s build.
     asm_link = os.path.join(rhel_repo, "include", "asm")
+    generated = os.path.join(
+        rhel_repo, "include", "generated", "autoconf.h")
+    module_lds = os.path.join(rhel_repo, "scripts", "module.lds")
+    headers_ready = (os.path.exists(asm_link)
+                     or (os.path.isfile(generated)
+                         and os.path.isfile(module_lds)))
     need_prepare = (not os.path.isfile(auto_conf)
-                    or not os.path.exists(asm_link))
+                    or not headers_ready)
 
     if need_prepare:
         with Spinner("build prep: make modules_prepare ..."):
@@ -8506,7 +8513,8 @@ def _mkmod_build(rhel_repo, toolbox_name, subsystem):
             warn("  mkmod: no host-arch kernel-*.config found; "
                  "reusing existing .config")
 
-        # 3. prepare / modules_prepare (needed after .config refresh)
+        # 3. prepare / modules_prepare after installing dist-configs
+        # arch .config (never olddefconfig).
         for step in ("make prepare", "make modules_prepare"):
             sp.progress(step)
             cmd, cwd = _toolbox_cmd(toolbox_name, step, rhel_repo)
