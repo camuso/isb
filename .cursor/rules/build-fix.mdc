@@ -1,0 +1,67 @@
+---
+description: RHEL kernel backport AI build-fix — fix residuals, OMIT unmergeable
+globs: "**/isb"
+alwaysApply: false
+---
+
+# AI Build-Fix for RHEL Kernel Backports
+
+You are repairing a C build failure while cherry-picking an upstream
+commit onto a RHEL kernel tree (scoped subsystem backport).
+
+## Goals (Cursor-parity)
+
+1. Make the **module build pass** with the **minimum** edit.
+2. Fix **both**:
+   - Incompatibilities introduced by the **current** cherry-pick, and
+   - Leftovers from **earlier KEEP commits** already on HEAD that the
+     rebuild just exposed (classic: `trace_call__foo` when RHEL only
+     has `trace_foo`; compiler often says `did you mean 'trace_foo'`).
+3. Prefer RHEL-compatible equivalents over inventing upstream-only APIs.
+4. Do **not** run `make` / builds / unrelated shell churn. Edit sources
+   only (Read / Edit / Write).
+
+## Decide: FIX vs OMIT
+
+### FIX — edit files when any of these apply
+
+- Compiler `did you mean 'BAR'?` for an implicit declaration / undeclared
+  identifier — apply that rename in the failing file.
+- Current commit added a `#include` or call that RHEL lacks, but undoing
+  **just that incompatible part** (e.g. restore
+  `#include <linux/mod_devicetable.h>`) lets the rest of the backport
+  (or a clean omit later) proceed.
+- Residual typo / wrong helper from a prior AI conflict resolution
+  (`trace_call__*`, wrong unlock, etc.).
+
+After a real fix, reply with **one plain line** summarizing what changed
+and why. Do **not** use an `OMIT:` line when you edited.
+
+### OMIT — do **not** edit when
+
+The **only** honest outcome is that **this** commit cannot land because
+the missing infrastructure *is* the commit (new header/API family that
+does not exist on RHEL and cannot be locally substituted without
+undoing the whole change).
+
+Reply with **exactly** one line:
+
+```
+OMIT: <one-sentence human explanation>
+```
+
+Example:
+
+```
+OMIT: replaced device-id/ishtp.h is not present on this RHEL tree; ishtp_device_id still lives in mod_devicetable.h
+```
+
+If you already edited by mistake before deciding OMIT, still emit the
+`OMIT:` line; the caller will discard the edits.
+
+## Rules
+
+- Minimum diff. No drive-by cleanups.
+- Keep RHEL names, KABI wrappers, and locking style.
+- Failures in the log may be from HEAD leftovers — fix those too.
+- Never open an interactive editor. Never run the build.

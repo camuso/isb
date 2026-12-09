@@ -17,13 +17,13 @@ RHEL-compliant commit messages suitable for merge requests.
 - **Divergence detection** : determines which upstream commits are already
   present in the RHEL tree and skips them.
 - **Conflict resolution** : four policies:
-  - `ai` (Cursor AI Rule) : Cursor Opus agent resolves conflicts
+  - `ai` (Claude AI Rule) : Claude Code via EnMaaS resolves conflicts
     automatically, then presents a review menu (accept / redo in
-    editor / skip) — **default** when cursor-sdk and CURSOR_API_KEY
+    editor / skip) — **default** when `claude` and an EnMaaS API key
     are available
   - `patchpal` : launch the [patchpal](https://github.com/camuso/patchpal)
     GUI for interactive three-way merge (fallback default when a display
-    is available but cursor-sdk is not)
+    is available but Claude/EnMaaS is not)
   - `edit` : open conflicted files in your editor
   - `abort` : stop on any in-scope conflict
 - **Build testing** : after conflicts (or every commit / never — configurable),
@@ -97,10 +97,13 @@ RHEL-compliant commit messages suitable for merge requests.
   single-keypress menu.
 - **User Config** : stable preferences live in
   `~/.config/isb/config.json` — conflict/build policy, editor, ailog,
-  AI provider, API key path/env (never the raw secret), and model
-  preference lists. View with `isb status`, edit with `isb config`
-  (or `C` from Parameters / session, or when prompted by `isb new`).
-  Config menu `v` toggles **View resolutions** (on/off). When on,
+  AI provider, API key path/env (never the raw secret), model
+  preference lists, Signed-off-by, and Assisted-by. View with
+  `isb status`, edit with `isb config` (or `C` from Parameters /
+  session, or when prompted by `isb new`). For **Assisted-by** /
+  **Signed-off-by** (`a` / `s` in Config): Enter keeps the current
+  value; type `-` (or `none` / `clear`) to clear the field. Config
+  menu `v` toggles **View resolutions** (on/off). When on,
   every in-scope conflict resolution auto-opens the **net pick**
   view side-by-side: HEAD→resolved (clean merges + fixes that
   changed RHEL; left pane may be an empty stub if RHEL matched
@@ -136,13 +139,13 @@ RHEL-compliant commit messages suitable for merge requests.
   isb/AI omits (inapplicable, already applied, etc.) record their reason.
   Both rewrite `omit_commits.txt` (and trim `keep_commits.txt`) immediately.
 - **AI conflict explanation & build-fix** : `--ailog` (on by default) calls
-  Claude via the Cursor SDK for two purposes:
+  Claude Code via EnMaaS for two purposes:
   1. After every conflict resolution, generates a concise explanation of
      *why* the conflict occurred and *what* the resolution changed,
      appended to the commit message Conflicts stanza and the conflict
      report file.
   2. When a build fails and pattern-based auto-fix cannot resolve it,
-     spawns a Cursor agent to read the compiler errors, examine the
+     runs Claude Code to read the compiler errors, examine the
      failing source, apply minimal fixes, and rebuild : retrying up to
      3 times before falling back to the manual menu.
   Disable with `--no-ailog`.
@@ -156,7 +159,7 @@ RHEL-compliant commit messages suitable for merge requests.
   If missing commits are found, isb notifies with options (continue
   resolve anyway / skip / menu / quit) instead of hard-exiting. When a
   single missing commit owns most of a file’s conflict lines, the UI
-  marks it **likely blocked**. Per-hunk rankings are fed to Cursor AI
+  marks it **likely blocked**. Per-hunk rankings are fed to Claude AI
   Rule resolve and `--ailog` explanation prompts.
 - **Reviewer-style conflict notes** : the Conflicts stanza in commit
   messages produces descriptions reviewers expect:
@@ -168,7 +171,7 @@ RHEL-compliant commit messages suitable for merge requests.
   - Known upstream-only APIs flagged via `api-replacements.json`
   - Function names and change characterization
     (e.g. `added return value capture in sev_init()`)
-  - Ends with `  Resolved-by: isb/cursor[/<model>]` for non-interactive
+  - Ends with `  Resolved-by: isb/enmaas[/<model>]` for non-interactive
     isb AI; interactive patchpal gets `Assisted-by: patchpal` instead
 - **Commit review with omit toggle** : the interactive commit review
   page (`v` hotkey) shows previously omitted commits with a ✘ mark.
@@ -197,9 +200,10 @@ RHEL-compliant commit messages suitable for merge requests.
   See **Toolbox path rules** below.
 - [patchpal](https://github.com/camuso/patchpal) (optional, for GUI
   conflict resolution; requires X11/Wayland display)
-- [cursor-sdk](https://pypi.org/project/cursor-sdk/) + `CURSOR_API_KEY`
-  (optional, for AI conflict explanation via `--ailog` and Cursor AI
-  Rule conflict resolution via `--conflict-policy ai`)
+- [Claude Code](https://code.claude.com/) CLI (`claude`) + an EnMaaS
+  API key (optional, for AI conflict explanation via `--ailog`, Claude
+  AI Rule conflict resolution via `--conflict-policy ai`, and AI
+  build-fix)
 
 ### Toolbox path rules
 
@@ -219,34 +223,56 @@ cannot see, are not supported — bind-mount the tree explicitly or keep
 the repo under `$HOME`. Path/mount failures are treated as infrastructure
 errors (AI build-fix is skipped).
 
-## Setting up the Cursor API Key
+## Setting up EnMaaS + Claude Code
 
-AI-assisted features require `cursor-sdk` and an API key (paid Cursor
-subscription). Without them, isb falls back to heuristic conflict notes.
+AI-assisted features require the Claude Code CLI (`claude`) and an
+EnMaaS API key (P&GE Model-as-a-Service). Without them, isb falls back
+to heuristic conflict notes / editor / patchpal.
+
+### Where to store the EnMaaS key
+
+There is **no single mandatory location**. isb accepts any of the
+following (first match wins):
+
+1. **Environment variable** — `ENMAAS_API_KEY`, or
+   `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` (also honored by Claude
+   Code). Config may rename the preferred env via `ai_api_key_env`.
+2. **Configured key file** — path in `~/.config/isb/config.json` as
+   `ai_api_key_file` (set via Config → `k`).
+3. **Default key file** — `~/.config/isb/api-keys/enmaas` with mode
+   `0600` (directory `0700`). This is the **shared** recommended path
+   for both **isb** and **`mkstatus -E`** — store the key once here.
+
+The secret is **never** written into `config.json`. Storing a personal
+key under `~/.config` with `chmod 600` is the expected baseline; you may
+also keep the canonical copy in Bitwarden (or another vault) and export
+or write the file when needed.
 
 **Easiest path:** in the isb Parameters menu press `C` → `k` → paste the
-key. isb writes `~/.config/isb/api-keys/cursor` with mode `0600` and
-records only that path in `config.json` (never the secret).
+key. isb writes `~/.config/isb/api-keys/enmaas` with mode `0600` and
+records only that path in `config.json`.
 
 Manual setup:
 
-1. `pip3 install cursor-sdk`
-2. Create a User API key at
-   [cursor.com/dashboard/api](https://cursor.com/dashboard/api)
-   (copy the full secret from the create dialog — shown once)
+1. Install the Claude Code CLI and ensure `claude` is on `$PATH`
+   (e.g. Anthropic’s `claude-code` dnf package).
+2. Create an EnMaaS API key from the EnMaaS / P&GE tooling portal
+   (see the EnMaaS page on The Source).
 3. Either paste via Config (`C` → `k`), or:
 
    ```sh
-   mkdir -p ~/.config/isb/api-keys
-   read -sp "Cursor API key: " key && printf '%s\n' "$key" > ~/.config/isb/api-keys/cursor
-   chmod 600 ~/.config/isb/api-keys/cursor
-   # Optional: also export for other tools
-   export CURSOR_API_KEY="$(cat ~/.config/isb/api-keys/cursor)"
+   mkdir -p -m 700 ~/.config/isb/api-keys
+   read -sp "EnMaaS API key: " key && printf '%s\n' "$key" > ~/.config/isb/api-keys/enmaas
+   chmod 600 ~/.config/isb/api-keys/enmaas
+   # Optional: also export for other tools (mkstatus -E, etc.)
+   export ENMAAS_API_KEY="$(cat ~/.config/isb/api-keys/enmaas)"
+   export ANTHROPIC_BASE_URL="https://api.enmaas.devshift.net"
    ```
 
 Model preference lists (analysis vs fix) are edited in Config (`m` / `f`).
-isb still picks the first listed model that `Cursor.models.list()` reports
-as available.
+isb picks the first listed model present in EnMaaS `/v1/models` when
+reachable, otherwise the first configured preference (Opus for analysis,
+Sonnet for fix by default).
 
 ## Installation
 

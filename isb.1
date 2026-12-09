@@ -31,22 +31,22 @@ GUI for interactive three-way merge),
 .B edit
 (open conflicted files in the user's editor),
 .B ai
-(Cursor AI Rule \(em Opus agent resolves automatically), or
+(Claude AI Rule \(em Claude Code via EnMaaS resolves automatically), or
 .B abort
 (stop on conflict).
 The default is
 .B ai
-(Cursor AI Rule)
-if cursor\-sdk and CURSOR_API_KEY are available, then
+(Claude AI Rule)
+if the Claude Code CLI and an EnMaaS API key are available, then
 .B patchpal
 if a graphical display and
 .BR patchpal (1)
 are present, otherwise
 .BR edit .
 .PP
-The Cursor AI Rule
+The Claude AI Rule
 .RB ( ai )
-policy uses a Cursor Opus agent to resolve conflicts automatically,
+policy uses Claude Code via EnMaaS to resolve conflicts automatically,
 presenting a review menu afterward.
 The
 .B patchpal
@@ -110,8 +110,8 @@ Function names and change characterization
 (e.g.\& \fIadded return value capture in sev_init()\fR).
 .IP \(bu 2
 When in-scope conflicts were resolved by automation, the stanza ends with
-.BR Resolved\-by:\ isb
-(Cursor AI Rule),
+.BR Resolved\-by:\ isb/enmaas[/<model>]
+(Claude AI Rule),
 .BR Resolved\-by:\ patchpal ,
 or
 .BI Resolved\-by:\ <provider>
@@ -203,10 +203,10 @@ API key path/env, model preference lists) are edited in the Config menu
 .RB ( C )
 and stored in
 .I ~/.config/isb/config.json .
-The API key secret is never written to that file; Config can paste a key
-into
-.I ~/.config/isb/api-keys/cursor
-with mode 0600.
+The API key secret is never written to that file.
+See
+.B ENMAAS KEY STORAGE
+below for where the key may live.
 .PP
 Phase\ 3 also inspects each commit's Kconfig diff for newly added
 .B config FOO
@@ -307,6 +307,19 @@ pick view: HEAD\to resolved side\-by\-side with markers\to resolved
 (or markers alone when HEAD was unchanged). Full\-file upstream vs
 resolved drift remains available from the review menu
 .RB ( u ).
+For text fields
+.B Assisted\-by
+.RB ( a )
+and
+.B Signed\-off\-by
+.RB ( s ):
+press Enter to keep the current value; type
+.B \-
+(or
+.B none
+/
+.BR clear )
+to clear the field.
 Conflicted files are snapshotted with markers under
 .I conflict\-snapshots/
 for Redo.
@@ -448,7 +461,7 @@ Enable or disable AI-assisted conflict explanation and build-fix
 (default: on).
 When enabled,
 .B isb
-uses the Cursor SDK to call Claude in two situations:
+uses Claude Code via EnMaaS in two situations:
 .RS
 .TP
 .B Conflict explanation
@@ -463,8 +476,8 @@ When a build fails and the pattern-based auto-fix
 .RB ( api\-replacements.json )
 cannot resolve it,
 .B isb
-spawns a Cursor agent that examines the compiler errors, reads the
-failing source files, and applies minimal fixes.
+runs Claude Code to examine the compiler errors, read the
+failing source files, and apply minimal fixes.
 It then rebuilds and retries up to 3 times.
 If all AI attempts fail,
 .B isb
@@ -472,45 +485,91 @@ falls through to the manual Skip / Fix / Abort menu.
 .RE
 .IP
 Requires the
-.B cursor-sdk
-Python package, the
-.B CURSOR_API_KEY
-environment variable, and a Cursor paid subscription.
-If either the package or the key is missing,
+.B claude
+CLI (Claude Code) and an EnMaaS API key (see
+.B ENMAAS KEY STORAGE ).
+If either is missing,
 .B isb
 prints a one-time warning and falls back to local heuristic analysis:
 .RS
 .nf
-CURSOR_API_KEY not set. Falling back to simpler conflict notes.
+ENMAAS_API_KEY / EnMaaS API key file not set. Falling back to simpler conflict notes.
 .fi
 .RE
 .IP
 .B isb
-automatically queries
-.B Cursor.models.list()
-at runtime and selects the best available model; no model name
-needs to be configured.
-.IP
-To set up:
-.RS
-.nf
-pip3 install cursor-sdk
-
-# Generate a key at cursor.com/dashboard/api
-# Click "New API Key" and copy the full secret (shown once)
-
-# Save the key to a file:
-echo "your-key-here" > ~/.cursor/cursor-worker-api-key
-
-# Add to ~/.bashrc or ~/.bash_profile:
-[ -f ~/.cursor/cursor-worker-api-key ] && \\
-  export CURSOR_API_KEY="$(cat ~/.cursor/cursor-worker-api-key)"
-.fi
-.RE
+selects models from Config preference lists
+.RB ( ai_model_analysis
+/
+.BR ai_model_fix ),
+preferring ids present in EnMaaS
+.BR /v1/models
+when reachable.
 .IP
 Also available interactively via the
 .B i
 key in the confirmation menu.
+.SS ENMAAS KEY STORAGE
+There is no single mandatory location for the EnMaaS API key.
+.B isb
+resolves it in this order (first match wins):
+.TP
+.B 1. Environment
+.BR ENMAAS_API_KEY ,
+then
+.BR ANTHROPIC_AUTH_TOKEN ,
+then
+.BR ANTHROPIC_API_KEY .
+Config may set
+.B ai_api_key_env
+to prefer a different variable name.
+.TP
+.B 2. Configured key file
+Path stored as
+.B ai_api_key_file
+in
+.I ~/.config/isb/config.json
+(set via Config \(em
+.BR k ).
+.TP
+.B 3. Default key file
+.I ~/.config/isb/api-keys/enmaas
+with mode
+.B 0600
+(directory
+.BR 0700 ).
+This is the recommended fixed path for machine-local storage and is
+shared with
+.B mkstatus \-E
+so one file serves both tools.
+.PP
+The secret is never written into
+.IR config.json .
+A personal key under
+.I ~/.config
+with mode 0600 is the expected baseline; Bitwarden or another vault may
+hold the canonical copy if you prefer.
+.PP
+To set up the default file:
+.RS
+.nf
+# Install Claude Code so `claude` is on PATH
+# Create an EnMaaS key from the P&GE EnMaaS portal (The Source)
+
+mkdir -p -m 700 ~/.config/isb/api-keys
+printf '%s\\n' "your-key-here" > ~/.config/isb/api-keys/enmaas
+chmod 600 ~/.config/isb/api-keys/enmaas
+
+# Optional: also export for other tools (mkstatus -E, etc.)
+export ENMAAS_API_KEY="$(cat ~/.config/isb/api-keys/enmaas)"
+export ANTHROPIC_BASE_URL="https://api.enmaas.devshift.net"
+.fi
+.RE
+.PP
+Or paste via Config:
+.B C
+then
+.BR k .
 .SH DEPENDENCIES
 On startup,
 .B isb
@@ -590,9 +649,17 @@ If not provided on the command line and not saved in the session,
 auto-detects it from
 .BR "git config user.name" " and " "git config user.email" .
 If auto-detection fails, the user is prompted interactively.
-Also editable as field
-.B 9
-in the confirmation menu.
+Also editable in Config
+.RB ( C
+then
+.BR s ):
+Enter keeps the current value;
+.B \-
+(or
+.B none
+/
+.BR clear )
+clears the stored preference.
 .SS "Optional arguments"
 .TP
 .BI \-\-jira " URL"
@@ -661,8 +728,8 @@ Default:
 How to handle in-scope file conflicts.
 Default:
 .B ai
-(Cursor AI Rule)
-if cursor\-sdk and CURSOR_API_KEY are available, then
+(Claude AI Rule)
+if Claude Code and an EnMaaS API key are available, then
 .B patchpal
 if a graphical display and patchpal are present, otherwise
 .BR edit .
@@ -686,12 +753,11 @@ Open conflicted files in the user's editor for manual resolution.
 See
 .BR \-\-editor .
 .TP
-.B ai " (Cursor AI Rule)"
-Use a Cursor Opus agent to resolve conflicts automatically.
-Requires
-.B cursor\-sdk
-and
-.BR CURSOR_API_KEY .
+.B ai " (Claude AI Rule)"
+Use Claude Code via EnMaaS to resolve conflicts automatically.
+Requires the
+.B claude
+CLI and an EnMaaS API key.
 The agent receives the conflict markers, upstream context, and RHEL
 specifics, then edits each file to remove all conflict markers.
 After AI resolution, the standard review menu lets you accept the
@@ -700,7 +766,7 @@ The AI follows the methodology in
 .I .cursor/rules/conflict\-analysis.mdc
 \(em preserve RHEL-specific code, apply upstream changes, and verify
 lock/unlock correctness on all code paths.
-If the SDK or API key is unavailable, isb falls back to
+If Claude Code or the EnMaaS key is unavailable, isb falls back to
 .BR edit .
 .TP
 .B abort
@@ -752,6 +818,17 @@ Skip the interactive confirmation menu and proceed immediately.
 .BI \-\-assisted\-by " \"NAME <EMAIL>\""
 Assisted-by trailer added to commit messages, e.g.\&
 .IR "Claude <no-reply@anthropic.com>" .
+The default is also editable in Config
+.RB ( C
+then
+.BR a );
+Enter keeps the current value, and
+.B \-
+(or
+.B none
+/
+.BR clear )
+clears it so no Assisted\-by trailer is stored as a preference.
 .TP
 .BI \-\-skip " HASH ..."
 Exclude specific commit(s) by hash prefix.
@@ -936,7 +1013,7 @@ isb \-\-conflict\-policy patchpal
 .fi
 .RE
 .PP
-AI-assisted conflict resolution with Cursor Opus:
+AI-assisted conflict resolution with Claude Code / EnMaaS:
 .PP
 .RS
 .nf

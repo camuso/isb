@@ -42,12 +42,16 @@ SUB = "-" * 74
 
 CONFLICT_POLICIES = ["patchpal", "edit", "ai", "abort"]
 CONFLICT_POLICY_LABELS = {
-    "ai": "Cursor AI Rule",
+    "ai": "Claude AI Rule",
     "patchpal": "patchpal",
     "edit": "edit",
     "abort": "abort",
 }
 BUILD_POLICIES = ["conflict", "every", "none"]
+
+# EnMaaS (Anthropic-compatible) + Claude Code CLI for AI features.
+ENMAAS_DEFAULT_BASE_URL = "https://api.enmaas.devshift.net"
+CLAUDE_CODE_TIMEOUT_SEC = 900
 
 _cherrypick_repo = None
 
@@ -78,9 +82,8 @@ _USER_CONFIG_DIR = os.path.join(
 _USER_CONFIG_FILE = os.path.join(_USER_CONFIG_DIR, "config.json")
 _USER_API_KEYS_DIR = os.path.join(_USER_CONFIG_DIR, "api-keys")
 
-# Providers currently wired for AI explain/resolve.  Additional providers
-# will be added later; Config already stores ai_provider for that.
-AI_PROVIDERS = ["cursor"]
+# Providers wired for AI explain/resolve via Claude Code + EnMaaS.
+AI_PROVIDERS = ["enmaas"]
 
 # Defaults for ~/.config/isb/config.json — rarely change between backports.
 CONFIG_DEFAULTS = {
@@ -91,21 +94,20 @@ CONFIG_DEFAULTS = {
     "view_resolutions": False,
     "assisted_by": "",
     "signed_off_by": "",
-    "ai_provider": "cursor",
-    "ai_api_key_env": "CURSOR_API_KEY",
+    "ai_provider": "enmaas",
+    "ai_api_key_env": "ENMAAS_API_KEY",
     "ai_api_key_file": "",
+    "ai_base_url": ENMAAS_DEFAULT_BASE_URL,
     "ai_model_analysis": [
         "claude-opus-4-6",
         "claude-opus-4-5",
-        "claude-sonnet-5",
         "claude-sonnet-4-6",
+        "claude-sonnet-4-5",
         "default",
     ],
     "ai_model_fix": [
-        "claude-sonnet-5",
         "claude-sonnet-4-6",
         "claude-sonnet-4-5",
-        "claude-sonnet-4",
         "claude-opus-4-6",
         "default",
     ],
@@ -187,14 +189,29 @@ def ensure_user_config(session=None):
                 if k == "build_policy" and val not in BUILD_POLICIES:
                     continue
                 _user_config[k] = val
-        legacy = os.path.expanduser("~/.cursor/cursor-worker-api-key")
-        if os.path.isfile(legacy) and not _user_config.get("ai_api_key_file"):
-            _user_config["ai_api_key_file"] = legacy
+        # Prefer EnMaaS key file; do not auto-adopt revoked Cursor keys.
+        enmaas_key = os.path.join(_USER_API_KEYS_DIR, "enmaas")
+        if os.path.isfile(enmaas_key) and not _user_config.get("ai_api_key_file"):
+            _user_config["ai_api_key_file"] = enmaas_key
+
+    # Migrate stale cursor provider defaults to EnMaaS.
+    migrated = False
+    if _user_config.get("ai_provider") == "cursor":
+        _user_config["ai_provider"] = "enmaas"
+        migrated = True
+    if (_user_config.get("ai_api_key_env") or "") == "CURSOR_API_KEY":
+        _user_config["ai_api_key_env"] = "ENMAAS_API_KEY"
+        migrated = True
+    if not _user_config.get("ai_base_url"):
+        _user_config["ai_base_url"] = ENMAAS_DEFAULT_BASE_URL
+        migrated = True
 
     if created:
         save_user_config()
         info(f"Created {_USER_CONFIG_FILE}")
         info("  Press C in the Parameters menu to edit Config.")
+    elif migrated:
+        save_user_config()
 
     _config_loaded = True
     return _user_config
@@ -230,30 +247,40 @@ def apply_user_config_to_args(args):
             _session["editor"] = ed
 
 
+def _enmaas_env_candidates(configured_env=None):
+    """Ordered env var names that may hold an EnMaaS / Claude gateway token."""
+    names = []
+    if configured_env:
+        names.append(configured_env)
+    for name in ("ENMAAS_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
+        if name not in names:
+            names.append(name)
+    return names
+
+
 def _get_api_key(provider=None):
     """Resolve the API key for *provider* without printing it.
 
-    Order: configured env var → configured key file → legacy Cursor paths.
+    Order: configured/common env vars → configured key file →
+    ~/.config/isb/api-keys/enmaas.
     Returns "" if unavailable.
     """
     ensure_user_config(_session)
-    provider = provider or get_config("ai_provider") or "cursor"
+    provider = provider or get_config("ai_provider") or "enmaas"
 
-    env_name = get_config("ai_api_key_env") or "CURSOR_API_KEY"
-    if provider == "cursor" and env_name:
-        val = os.environ.get(env_name, "")
-        if val.strip():
-            return val.strip()
+    env_name = get_config("ai_api_key_env") or "ENMAAS_API_KEY"
+    if provider == "enmaas":
+        for name in _enmaas_env_candidates(env_name):
+            val = os.environ.get(name, "")
+            if val.strip():
+                return val.strip()
 
     key_file = get_config("ai_api_key_file") or ""
     candidates = []
     if key_file:
         candidates.append(os.path.expanduser(key_file))
-    if provider == "cursor":
-        candidates.extend([
-            os.path.join(_USER_API_KEYS_DIR, "cursor"),
-            os.path.expanduser("~/.cursor/cursor-worker-api-key"),
-        ])
+    if provider == "enmaas":
+        candidates.append(os.path.join(_USER_API_KEYS_DIR, "enmaas"))
     seen = set()
     for path in candidates:
         if not path or path in seen:
@@ -273,15 +300,15 @@ def _get_api_key(provider=None):
 def _api_key_status():
     """Human-readable key status for Config UI (never reveals the secret)."""
     ensure_user_config(_session)
-    env_name = get_config("ai_api_key_env") or "CURSOR_API_KEY"
-    if os.environ.get(env_name, "").strip():
-        return f"env {env_name} (set)"
+    env_name = get_config("ai_api_key_env") or "ENMAAS_API_KEY"
+    for name in _enmaas_env_candidates(env_name):
+        if os.environ.get(name, "").strip():
+            return f"env {name} (set)"
     key_file = get_config("ai_api_key_file") or ""
     paths = []
     if key_file:
         paths.append(os.path.expanduser(key_file))
-    paths.append(os.path.join(_USER_API_KEYS_DIR, "cursor"))
-    paths.append(os.path.expanduser("~/.cursor/cursor-worker-api-key"))
+    paths.append(os.path.join(_USER_API_KEYS_DIR, "enmaas"))
     for path in paths:
         if os.path.isfile(path):
             try:
@@ -297,7 +324,7 @@ def _write_api_key_file(key, path=None):
     """Write *key* to a 0600 file; return the path used."""
     if path is None:
         os.makedirs(_USER_API_KEYS_DIR, exist_ok=True)
-        path = os.path.join(_USER_API_KEYS_DIR, "cursor")
+        path = os.path.join(_USER_API_KEYS_DIR, "enmaas")
     else:
         path = os.path.expanduser(path)
         parent = os.path.dirname(path)
@@ -316,6 +343,13 @@ def _write_api_key_file(key, path=None):
     return path
 
 
+def _ai_base_url():
+    """EnMaaS / Anthropic-compatible gateway root (no trailing slash)."""
+    ensure_user_config(_session)
+    url = (get_config("ai_base_url") or ENMAAS_DEFAULT_BASE_URL).strip()
+    return url.rstrip("/")
+
+
 def _config_summary_line():
     """One-line Config summary for the Parameters menu."""
     ensure_user_config(_session)
@@ -323,7 +357,7 @@ def _config_summary_line():
     if pol not in CONFLICT_POLICIES:
         pol = "auto"
     plabel = CONFLICT_POLICY_LABELS.get(pol, pol)
-    provider = get_config("ai_provider") or "cursor"
+    provider = get_config("ai_provider") or "enmaas"
     ailog = "ailog on" if get_config("ailog") else "ailog off"
     vres = ("view-res on" if get_config("view_resolutions")
             else "view-res off")
@@ -371,7 +405,7 @@ def _format_config_field_display(field):
         if field == "ai_api_key":
             return _api_key_status()
         if field == "ai_api_key_env":
-            return get_config("ai_api_key_env") or "CURSOR_API_KEY"
+            return get_config("ai_api_key_env") or "ENMAAS_API_KEY"
         path = get_config("ai_api_key_file") or ""
         return path if path else "(default search paths)"
     if field == "conflict_policy":
@@ -1296,16 +1330,16 @@ _HELP_TOPICS = {
         "--conflict-policy {patchpal,edit,ai,abort}",
         "In-scope conflict resolution strategy.",
         textwrap.dedent("""\
-            Cursor AI Rule
-                      - Use a Cursor Opus agent to resolve conflicts
+            Claude AI Rule
+                      - Use Claude Code via EnMaaS to resolve conflicts
                         automatically (internal name: ai).  Requires
-                        cursor-sdk and an API key (Config → k).
+                        the claude CLI and an EnMaaS API key (Config → k).
             patchpal  - Launch the patchpal GUI mergetool.
             edit      - Open conflicted files in the configured editor.
             abort     - Abort on any in-scope conflict.
 
             Default: value from ~/.config/isb/config.json if set,
-            else Cursor AI Rule when available, then patchpal, else edit.
+            else Claude AI Rule when available, then patchpal, else edit.
 
             Configure via Config menu (C).
         """),
@@ -1437,8 +1471,8 @@ _HELP_TOPICS = {
         "--ailog / --no-ailog",
         "AI-generated conflict explanation and build-fix (default: on).",
         textwrap.dedent("""\
-            When enabled (the default), isb uses the Cursor SDK to call
-            Claude in two situations:
+            When enabled (the default), isb uses Claude Code via EnMaaS
+            in two situations:
 
             1. CONFLICT EXPLANATION
                After every conflict resolution, Claude reads the upstream
@@ -1457,19 +1491,19 @@ _HELP_TOPICS = {
             2. ITERATIVE BUILD-FIX
                When a build fails after cherry-pick and the pattern-based
                auto-fix (api-replacements.json) cannot resolve it, isb
-               spawns a Cursor agent that reads the compiler errors,
-               examines the failing source files, and applies minimal
+               runs Claude Code via EnMaaS to read the compiler errors,
+               examine the failing source files, and apply minimal
                fixes.  isb then rebuilds and retries up to 3 times.
                If all AI attempts fail, isb falls back to the manual
                Skip / Fix / Abort menu.
 
-            Requires the cursor-sdk Python package and an API key
-            (Config → k, or CURSOR_API_KEY).  If either is missing, isb
+            Requires the Claude Code CLI (claude) and an EnMaaS API key
+            (Config → k, or ENMAAS_API_KEY).  If either is missing, isb
             falls back to local heuristic analysis.
 
             Setup:
-              pip3 install cursor-sdk
-              # Generate a key at cursor.com/dashboard/api
+              # Install Claude Code CLI, then create an EnMaaS key
+              # (see Source: EnMaaS / P&GE tooling docs)
               # Or press C → k in the isb Config menu to paste/store it
 
             Configure ailog and keys via Config menu (C).
@@ -1644,10 +1678,10 @@ def parse_args():
     p.add_argument("--conflict-policy", default=None,
                     choices=CONFLICT_POLICIES,
                     help="In-scope conflict resolution: patchpal (GUI), "
-                         "edit (manual), ai (Cursor AI Rule), abort "
-                         "(default: Cursor AI Rule if cursor-sdk "
-                         "available, else patchpal if display, "
-                         "else edit)")
+                         "edit (manual), ai (Claude AI Rule), abort "
+                         "(default: Claude AI Rule if Claude Code + "
+                         "EnMaaS key available, else patchpal if "
+                         "display, else edit)")
     p.add_argument("--editor", default=None,
                     help="Editor for --conflict-policy=edit "
                          "(default: vim, saved in session)")
@@ -1920,8 +1954,8 @@ def _format_value(field, val):
         plabel = CONFLICT_POLICY_LABELS[val]
         if val == "patchpal" and not _has_display():
             return f"{DIM}{plabel}{OFF} {WRN}(requires GUI) **{OFF}"
-        if val == "ai" and not _cursor_sdk_available():
-            return f"{DIM}{plabel}{OFF} {WRN}(requires cursor-sdk) **{OFF}"
+        if val == "ai" and not _ai_available():
+            return f"{DIM}{plabel}{OFF} {WRN}(requires claude+EnMaaS) **{OFF}"
         return plabel
     return str(val)
 
@@ -1997,7 +2031,7 @@ def _edit_field(field, label, current, required):
             plabel = CONFLICT_POLICY_LABELS.get(p, p)
             if p == "patchpal" and not _has_display():
                 opt_labels.append(f"{DIM}{plabel}{OFF}")
-            elif p == "ai" and not _cursor_sdk_available():
+            elif p == "ai" and not _ai_available():
                 opt_labels.append(f"{DIM}{plabel}{OFF}")
             else:
                 opt_labels.append(plabel)
@@ -2013,9 +2047,9 @@ def _edit_field(field, label, current, required):
             if resolved == "patchpal" and not _has_display():
                 print(f"  {WRN}Note: patchpal requires a graphical "
                       f"display (X11/Wayland){OFF}")
-            if resolved == "ai" and not _cursor_sdk_available():
-                print(f"  {WRN}Note: Cursor AI Rule requires "
-                      f"cursor-sdk and CURSOR_API_KEY{OFF}")
+            if resolved == "ai" and not _ai_available():
+                print(f"  {WRN}Note: Claude AI Rule requires "
+                      f"claude CLI and an EnMaaS API key{OFF}")
             return resolved
         warn(f"    Invalid choice '{val}', keeping '{display}'")
         return current
@@ -2521,10 +2555,10 @@ def _prompt_api_key_setup():
     """Interactive API key configuration (never echoes the secret)."""
     print(f"\n  Current: {INF}{_api_key_status()}{OFF}")
     print(f"  {MNU}1{OFF}  Paste key → save to "
-          f"~/.config/isb/api-keys/cursor (mode 600)")
+          f"~/.config/isb/api-keys/enmaas (mode 600)")
     print(f"  {MNU}2{OFF}  Set key file path")
     print(f"  {MNU}3{OFF}  Set env var name "
-          f"(default CURSOR_API_KEY)")
+          f"(default ENMAAS_API_KEY)")
     print(f"  {MNU}4{OFF}  Clear file path from config")
     print(f"  {MNU}q{OFF}  Cancel")
     print(f"  {BLD}Choice:{OFF} ", end="", flush=True)
@@ -2540,9 +2574,11 @@ def _prompt_api_key_setup():
             warn("  Empty key — cancelled.")
             return
         path = _write_api_key_file(key)
-        # Also export for this process so SDK calls work immediately
-        env_name = get_config("ai_api_key_env") or "CURSOR_API_KEY"
+        # Also export for this process so Claude Code works immediately
+        env_name = get_config("ai_api_key_env") or "ENMAAS_API_KEY"
         os.environ[env_name] = key
+        os.environ["ANTHROPIC_AUTH_TOKEN"] = key
+        os.environ["ANTHROPIC_API_KEY"] = key
         status(f"  Saved key to {path} (mode 600)")
     elif ch == '2':
         cur = get_config("ai_api_key_file") or ""
@@ -2552,7 +2588,7 @@ def _prompt_api_key_setup():
             save_user_config()
             status(f"  ai_api_key_file = {get_config('ai_api_key_file')}")
     elif ch == '3':
-        cur = get_config("ai_api_key_env") or "CURSOR_API_KEY"
+        cur = get_config("ai_api_key_env") or "ENMAAS_API_KEY"
         val = input(f"  Env var name [{cur}]: ").strip()
         if val:
             set_config("ai_api_key_env", val)
@@ -2596,7 +2632,7 @@ def show_config_menu(params):
             if ftype == "apikey":
                 display = _api_key_status()
             elif ftype == "provider":
-                display = get_config("ai_provider") or "cursor"
+                display = get_config("ai_provider") or "enmaas"
             elif ftype == "modellist":
                 prefs = get_config(field) or []
                 if isinstance(prefs, list) and prefs:
@@ -2692,7 +2728,7 @@ def show_config_menu(params):
                 if nxt == "patchpal" and not _has_display():
                     warn("  patchpal requires a graphical display")
                 elif nxt == "ai" and not _ai_provider_available():
-                    warn("  AI provider needs cursor-sdk + API key "
+                    warn("  AI provider needs claude CLI + EnMaaS key "
                          "(press k to configure)")
             else:
                 status(f"  {label}: {nxt}")
@@ -2728,16 +2764,24 @@ def show_config_menu(params):
         if field == "editor" and not cur:
             cur = _get_editor()
         print()
+        if field in ("assisted_by", "signed_off_by"):
+            print(f"  {DIM}Enter to keep, - to clear{OFF}")
         val = input(f"  {label} [{cur}]: ").strip()
-        if val:
+        if val in ("-", "none", "None", "clear"):
+            set_config(field, "")
+            save_user_config()
+            if field == "assisted_by":
+                _session["assisted_by"] = ""
+                # Params menu may still show the old value until sync
+            status(f"  {label}: {WRN}(cleared){OFF}")
+        elif val:
             set_config(field, val)
             save_user_config()
             if field == "editor":
                 _session["editor"] = val
+            if field == "assisted_by":
+                _session["assisted_by"] = val
             status(f"  {label}: {val}")
-        elif val == "" and field in ("assisted_by", "signed_off_by"):
-            # Allow clearing with a single space? Keep as-is on Enter.
-            pass
 
 
 def show_confirmation_menu(params):
@@ -6301,11 +6345,16 @@ def _group_prereq_series(missing_list):
 
 _sdk_warned = False
 
+def _find_claude_cli():
+    """Return path to the Claude Code CLI, or None."""
+    return shutil.which("claude")
+
+
 def _ai_provider_available(provider=None):
     """Return True if the configured (or named) AI provider can be used."""
     global _sdk_warned
     ensure_user_config(_session)
-    provider = provider or get_config("ai_provider") or "cursor"
+    provider = provider or get_config("ai_provider") or "enmaas"
 
     if provider not in AI_PROVIDERS:
         if not _sdk_warned:
@@ -6314,30 +6363,33 @@ def _ai_provider_available(provider=None):
                  f"Falling back to simpler conflict notes.")
         return False
 
-    if provider == "cursor":
-        if not _get_api_key("cursor"):
+    if provider == "enmaas":
+        if not _get_api_key("enmaas"):
             if not _sdk_warned:
                 _sdk_warned = True
-                env_name = get_config("ai_api_key_env") or "CURSOR_API_KEY"
-                warn(f"  {env_name} / API key file not set. "
+                env_name = get_config("ai_api_key_env") or "ENMAAS_API_KEY"
+                warn(f"  {env_name} / EnMaaS API key file not set. "
                      f"Falling back to simpler conflict notes.")
             return False
-        try:
-            import cursor_sdk  # noqa: F401
-            return True
-        except ImportError:
+        if not _find_claude_cli():
             if not _sdk_warned:
                 _sdk_warned = True
-                warn("  cursor-sdk not installed. "
+                warn("  Claude Code CLI ('claude') not found in PATH. "
                      "Falling back to simpler conflict notes.")
             return False
+        return True
 
     return False
 
 
 def _cursor_sdk_available():
-    """Compatibility wrapper: True when the Cursor AI provider is usable."""
-    return _ai_provider_available("cursor")
+    """Compatibility wrapper: True when the configured AI provider is usable."""
+    return _ai_provider_available()
+
+
+def _ai_available():
+    """True when EnMaaS + Claude Code are ready for AI features."""
+    return _ai_provider_available()
 
 
 # Built-in fallbacks if config lists are missing/empty
@@ -6345,8 +6397,9 @@ _DEFAULT_ANALYSIS_MODELS = list(CONFIG_DEFAULTS["ai_model_analysis"])
 _DEFAULT_FIX_MODELS = list(CONFIG_DEFAULTS["ai_model_fix"])
 
 _cached_models = {}
+_cached_enmaas_model_ids = None
 
-# Models actually used by Agent.prompt during the current cherry-pick
+# Models actually used by Claude Code during the current cherry-pick
 # (conflict resolve / build-fix).  Cleared at the start of each pick.
 _resolved_ai_models = []
 
@@ -6368,22 +6421,53 @@ def _primary_ai_model():
     return _resolved_ai_models[0] if _resolved_ai_models else None
 
 
+def _list_enmaas_models():
+    """Best-effort set of model ids from EnMaaS GET /v1/models."""
+    global _cached_enmaas_model_ids
+    if _cached_enmaas_model_ids is not None:
+        return _cached_enmaas_model_ids
+
+    api_key = _get_api_key()
+    if not api_key:
+        _cached_enmaas_model_ids = set()
+        return _cached_enmaas_model_ids
+
+    import urllib.error
+    import urllib.request
+
+    url = f"{_ai_base_url()}/v1/models"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "x-api-key": api_key,
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        ids = set()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and item.get("id"):
+                    ids.add(item["id"])
+        _cached_enmaas_model_ids = ids
+    except Exception:
+        _cached_enmaas_model_ids = set()
+    return _cached_enmaas_model_ids
+
+
 def _select_model(task="analysis"):
     """Pick the best available model from the configured preference list.
 
-    Queries Cursor.models.list() once per task and caches the result.
-    Preference lists come from user config (ai_model_analysis / ai_model_fix).
+    Prefers the first configured preference present in EnMaaS /v1/models
+    when that catalog is reachable; otherwise the first non-default pref.
     """
     if task in _cached_models:
         return _cached_models[task]
-
-    api_key = _get_api_key()
-    try:
-        from cursor_sdk import Cursor
-        available = {m.id for m in Cursor().models.list(api_key=api_key)}
-    except Exception:
-        _cached_models[task] = "default"
-        return "default"
 
     if task == "analysis":
         prefs = get_config("ai_model_analysis") or _DEFAULT_ANALYSIS_MODELS
@@ -6392,13 +6476,117 @@ def _select_model(task="analysis"):
     if isinstance(prefs, str):
         prefs = [p.strip() for p in prefs.split(",") if p.strip()]
 
+    available = _list_enmaas_models()
+    if available:
+        for pref in prefs:
+            if pref == "default":
+                continue
+            if pref in available:
+                _cached_models[task] = pref
+                return pref
+
     for pref in prefs:
-        if pref in available:
+        if pref and pref != "default":
             _cached_models[task] = pref
             return pref
 
     _cached_models[task] = "default"
     return "default"
+
+
+def _claude_code_env():
+    """Environment for Claude Code talking to EnMaaS."""
+    env = os.environ.copy()
+    env["ANTHROPIC_BASE_URL"] = _ai_base_url()
+    key = _get_api_key()
+    if key:
+        # EnMaaS expects Bearer; Claude Code also honors ANTHROPIC_API_KEY.
+        env["ANTHROPIC_AUTH_TOKEN"] = key
+        env["ANTHROPIC_API_KEY"] = key
+    # Force Anthropic Messages via EnMaaS — do not inherit Vertex/Bedrock
+    # provider selection from the user's shell (causes GCP credential errors).
+    for name in (
+        "CLAUDE_CODE_USE_VERTEX",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "ANTHROPIC_VERTEX_BASE_URL",
+        "CLOUD_ML_REGION",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ):
+        env.pop(name, None)
+    # Some Claude Code versions treat empty string as unset for provider pick.
+    env["CLAUDE_CODE_USE_VERTEX"] = ""
+    env["CLAUDE_CODE_USE_BEDROCK"] = ""
+    return env
+
+
+def _run_claude_code(prompt, cwd, model=None, allowed_tools=None,
+                     permission_mode="acceptEdits", add_dirs=None,
+                     append_system_prompt=None, bare=False):
+    """Run Claude Code non-interactively; return (stdout, returncode, err).
+
+    *allowed_tools* is a list such as [\"Read\", \"Edit\", \"Bash\"].
+    *bare* skips CLAUDE.md / hooks / plugin auto-discovery — important
+    when cwd is a kernel tree that would otherwise confuse the agent.
+    """
+    claude = _find_claude_cli()
+    if not claude:
+        return "", 127, "claude CLI not found in PATH"
+
+    cmd = [
+        claude, "-p", prompt,
+        "--output-format", "text",
+        "--permission-mode", permission_mode,
+    ]
+    if bare:
+        cmd.append("--bare")
+    if model and model != "default":
+        cmd.extend(["--model", model])
+    if allowed_tools:
+        cmd.extend(["--allowedTools", ",".join(allowed_tools)])
+    if append_system_prompt:
+        cmd.extend(["--append-system-prompt", append_system_prompt])
+    for d in add_dirs or []:
+        if d:
+            cmd.extend(["--add-dir", d])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=cwd or os.getcwd(),
+            env=_claude_code_env(),
+            capture_output=True,
+            text=True,
+            timeout=CLAUDE_CODE_TIMEOUT_SEC,
+        )
+    except subprocess.TimeoutExpired:
+        return "", 124, f"claude timed out after {CLAUDE_CODE_TIMEOUT_SEC}s"
+    except OSError as exc:
+        return "", 1, str(exc)
+
+    err = (proc.stderr or "").strip()
+    out = (proc.stdout or "").strip()
+    return out, proc.returncode, err
+
+
+def _build_fix_system_prompt():
+    """Load the Cursor-parity build-fix rule for Claude Code."""
+    rule = os.path.join(
+        os.path.dirname(os.path.realpath(__file__)),
+        ".cursor", "rules", "build-fix.mdc",
+    )
+    try:
+        with open(rule, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return ""
+    # Strip YAML frontmatter — Claude only needs the methodology body.
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end != -1:
+            text = text[end + 4:]
+    return text.strip()
 
 
 def _heuristic_skip_recommendation(analyses):
@@ -6515,7 +6703,7 @@ def _ensure_skip_recommendation_text(analyses, ai_explanation):
 
 
 def _ai_explain_conflicts(analyses, commit_hash, subject, upstream_repo):
-    """Use the Cursor SDK to generate an AI explanation of conflict resolutions.
+    """Use Claude Code via EnMaaS to explain conflict resolutions.
 
     Calls Claude with the diff, blame, and prerequisite data from each
     analysis dict and returns a concise explanation string suitable for
@@ -6524,12 +6712,10 @@ def _ai_explain_conflicts(analyses, commit_hash, subject, upstream_repo):
     review menu (not stored in the commit message).
 
     Returns:
-        str: AI-generated explanation, or "" if the SDK call fails.
+        str: AI-generated explanation, or "" if the call fails.
     """
-    if not _cursor_sdk_available():
+    if not _ai_available():
         return ""
-
-    from cursor_sdk import Agent, AgentOptions
 
     # Build a structured prompt with all conflict context
     sections = []
@@ -6569,6 +6755,7 @@ def _ai_explain_conflicts(analyses, commit_hash, subject, upstream_repo):
     prompt = f"""\
 You are advising on a RHEL kernel backport conflict resolution.
 DO NOT modify any files. Analysis and explanation only.
+Do not use tools. Reply with the analysis text only.
 
 Upstream commit: {commit_hash[:12]} {subject}
 
@@ -6597,11 +6784,11 @@ conflicts) in this exact format:
   <filepath>: <concise explanation>
 
 The explanation should tell a reviewer WHAT was done and WHY:
-- "kept RHEL's rcu_read_lock/in_shutdown guard (missing f2a31163d)"
-- "applied incoming flat IS_ERR alloc pattern"
-- "context drift from missing 305923bd3b6 (renamed recv_work to smi_work)"
-- "fixed error-path unlock: rcu_read_unlock -> srcu_read_unlock (lock mismatch)"
-- "dropped hunk; already present via prior backport"
+  - "kept RHEL's rcu_read_lock/in_shutdown guard (missing f2a31163d)"
+  - "applied incoming flat IS_ERR alloc pattern"
+  - "context drift from missing 305923bd3b6 (renamed recv_work to smi_work)"
+  - "fixed error-path unlock: rcu_read_unlock -> srcu_read_unlock (lock mismatch)"
+  - "dropped hunk; already present via prior backport"
 
 Then end with EXACTLY one recommendation line:
   RECOMMENDATION: SKIP — <one-sentence why omit is better>
@@ -6626,18 +6813,20 @@ Rules:
 
 Write the per-file lines, then the RECOMMENDATION line."""
 
+    model = _select_model(task="analysis")
     try:
-        from cursor_sdk import LocalAgentOptions
-        result = Agent.prompt(
+        out, rc, err = _run_claude_code(
             prompt,
-            AgentOptions(
-                api_key=_get_api_key(),
-                model=_select_model(task="analysis"),
-                local=LocalAgentOptions(cwd=os.getcwd()),
-            ),
+            cwd=os.getcwd(),
+            model=model,
+            allowed_tools=None,
+            permission_mode="dontAsk",
         )
-        if result.status == "finished" and result.result:
-            return result.result.strip()
+        if rc == 0 and out:
+            _note_ai_model(model)
+            return out
+        if err:
+            info(f"  AI analysis unavailable: {err}")
         return ""
     except Exception as e:
         info(f"  AI analysis unavailable: {e}")
@@ -7473,7 +7662,7 @@ def _format_hunk_prereq_prompt(hunk_prereqs_by_file):
 def _resolve_inscope_ai(in_scope_conflicts, rhel_repo,
                         commit_hash=None, upstream_repo=None,
                         hunk_prereqs_by_file=None):
-    """Use a Cursor Opus agent to resolve in-scope conflict files.
+    """Use Claude Code via EnMaaS to resolve in-scope conflict files.
 
     The agent receives the conflict markers, upstream context, and RHEL
     context, then edits each file to resolve the conflicts.  isb stages
@@ -7482,14 +7671,12 @@ def _resolve_inscope_ai(in_scope_conflicts, rhel_repo,
 
     Returns (notes, conflicted_files).
     """
-    if not _cursor_sdk_available():
-        warn("  Cursor AI Rule requires cursor-sdk + CURSOR_API_KEY.")
+    if not _ai_available():
+        warn("  Claude AI Rule requires Claude Code CLI + EnMaaS API key.")
         warn("  Falling back to editor.")
         return _resolve_inscope_edit(in_scope_conflicts, rhel_repo,
                                      commit_hash=commit_hash,
                                      upstream_repo=upstream_repo)
-
-    from cursor_sdk import Agent, AgentOptions, LocalAgentOptions
 
     notes = []
     file_list = " ".join(in_scope_conflicts)
@@ -7588,21 +7775,22 @@ then run git add on the resolved files.
     model = _select_model(task="analysis")
     try:
         with Spinner(
-                f"Cursor AI Rule resolving {n_files} file(s), "
+                f"Claude AI Rule resolving {n_files} file(s), "
                 f"{total_markers} conflict region(s)"
         ) as sp:
             sp.progress(estimate)
-            result = Agent.prompt(
+            _out, rc, err = _run_claude_code(
                 prompt,
-                AgentOptions(
-                    api_key=_get_api_key(),
-                    model=model,
-                    local=LocalAgentOptions(cwd=rhel_repo),
-                ),
+                cwd=rhel_repo,
+                model=model,
+                allowed_tools=["Read", "Edit", "Bash"],
+                permission_mode="acceptEdits",
             )
+        if rc != 0:
+            raise RuntimeError(err or f"claude exited {rc}")
         _note_ai_model(model)
     except Exception as e:
-        warn(f"  Cursor AI Rule failed: {e}")
+        warn(f"  Claude AI Rule failed: {e}")
         warn("  Falling back to editor.")
         return _resolve_inscope_edit(in_scope_conflicts, rhel_repo,
                                      commit_hash=commit_hash,
@@ -7620,14 +7808,15 @@ then run git add on the resolved files.
                 for m in ("<<<<<<<", "=======", ">>>>>>>"))
             if has_markers:
                 warn(f"  {WRN}AI left conflict markers in {cf}{OFF}")
-                notes.append(f"{cf}: Cursor AI Rule (residual markers — needs review)")
+                notes.append(
+                    f"{cf}: Claude AI Rule (residual markers — needs review)")
             else:
                 detail = _classify_conflict(cf, rhel_repo,
                                             commit_hash, upstream_repo)
-                notes.append(f"{cf}: Cursor AI Rule {detail}")
+                notes.append(f"{cf}: Claude AI Rule {detail}")
             git(f"add -- {cf}", cwd=rhel_repo, check=False)
         else:
-            notes.append(f"{cf}: removed by Cursor AI Rule")
+            notes.append(f"{cf}: removed by Claude AI Rule")
 
     return notes, list(in_scope_conflicts)
 
@@ -8800,27 +8989,142 @@ def try_fix_missing_api(build_output, rhel_repo):
     return bool(fixes_applied), fixes_applied
 
 
+# gcc/clang: "implicit declaration of function 'FOO'; did you mean 'BAR'?"
+# Also: "'FOO' undeclared ...; did you mean 'BAR'?"
+_DID_YOU_MEAN_RE = re.compile(
+    r"^(\S+\.[ch]):(\d+):\d+:\s*error:\s*"
+    r"(?:"
+    r"implicit declaration of function\s+['\u2018](\w+)['\u2019]"
+    r"|['\u2018](\w+)['\u2019]\s+undeclared"
+    r")"
+    r".*did you mean\s+['\u2018](\w+)['\u2019]\s*\?",
+    re.M | re.I,
+)
+
+
+def try_fix_did_you_mean(build_output, rhel_repo):
+    """Apply gcc/clang ``did you mean`` identifier fixes in-place.
+
+    Catches residual AI typos (e.g. ``trace_call__ishtp_dump`` →
+    ``trace_ishtp_dump``) without waiting on Claude.  Returns
+    ``(fixed, notes)``.
+    """
+    if not build_output:
+        return False, []
+    fixes_applied = []
+    seen = set()
+    for m in _DID_YOU_MEAN_RE.finditer(build_output):
+        filepath = m.group(1)
+        wrong = m.group(3) or m.group(4)
+        right = m.group(5)
+        if not wrong or not right or wrong == right:
+            continue
+        key = (filepath, wrong, right)
+        if key in seen:
+            continue
+        seen.add(key)
+        full_path = os.path.join(rhel_repo, filepath)
+        if not os.path.isfile(full_path):
+            continue
+        with open(full_path) as fh:
+            content = fh.read()
+        # Whole-identifier only — avoid rewriting longer names.
+        new_content, count = re.subn(
+            rf"\b{re.escape(wrong)}\b", right, content,
+        )
+        if count <= 0 or new_content == content:
+            continue
+        with open(full_path, "w") as fh:
+            fh.write(new_content)
+        git(f"add {filepath}", cwd=rhel_repo, check=False)
+        fixes_applied.append(
+            f"{filepath}: {wrong} → {right} (compiler suggestion)"
+        )
+    return bool(fixes_applied), fixes_applied
+
+
 AI_FIX_MAX_RETRIES = 3
+
+
+def _missing_include_from_build(build_output):
+    """Return the missing header path from a fatal include error, or None."""
+    if not build_output:
+        return None
+    m = re.search(
+        r"fatal error:\s*([^:\n]+):\s*No such file or directory",
+        build_output,
+    )
+    return m.group(1).strip() if m else None
+
+
+def _staged_introduces_missing_include(rhel_repo, build_output):
+    """If staged diff adds a #include that RHEL lacks, return an omit note."""
+    missing = _missing_include_from_build(build_output)
+    if not missing:
+        return None
+    r = git("diff HEAD", cwd=rhel_repo, check=False)
+    diff = r.stdout or ""
+    base = os.path.basename(missing)
+    candidates = {missing}
+    if base and base != missing:
+        candidates.add(base)
+    for path in candidates:
+        if (
+            f"+#include <{path}>" in diff
+            or f'+#include "{path}"' in diff
+            or re.search(
+                rf"^\+#include\s+[<\"]{re.escape(path)}[>\"]",
+                diff, re.M,
+            )
+        ):
+            return (
+                f"AI fix: RHEL lacks <{missing}>; the upstream change "
+                f"that introduced this include cannot land on this tree"
+            )
+    return None
+
+
+def _note_looks_unmergeable(note):
+    """True if an AI diagnosis says the commit cannot land on RHEL."""
+    n = (note or "").strip().lower()
+    if not n:
+        return False
+    if n.startswith("omit:"):
+        return True
+    markers = (
+        "cannot land",
+        "cannot be backported",
+        "cannot backport",
+        "does not exist",
+        "not present",
+        "not available",
+        "missing on this",
+        "lacks ",
+        "no equivalent",
+        "unmergeable",
+        "cannot be faithfully",
+    )
+    return any(m in n for m in markers)
 
 
 def _ai_fix_build(build_output, rhel_repo, commit_hash, subject,
                    subsystem, toolbox_name):
-    """Use the Cursor SDK agent to attempt an AI-driven build fix.
+    """Use Claude Code via EnMaaS to attempt an AI-driven build fix.
 
-    Spawns a local Cursor agent that can read and edit files in the repo.
-    The agent analyses the compiler errors and edits failing sources.
-    Failures may be from the current cherry-pick *or* leftovers from
-    earlier commits already on HEAD — fix both.  isb decides whether to
-    omit the current commit after the tree builds (inapplicable check).
+    Spawns Claude Code to read and edit files in the repo.  The agent
+    analyses the compiler errors and either edits failing sources or
+    concludes the current commit cannot land (OMIT).  Failures may be
+    from the current cherry-pick *or* leftovers from earlier commits
+    already on HEAD — fix both when possible.
 
     Returns:
-        (True, note)  if the agent edited at least one file
-        (False, "")   if the SDK is unavailable or the agent made no edits
+        ("fixed", note)  agent edited at least one file
+        ("omit", note)   commit cannot be faithfully backported
+        ("fail", note)   unavailable / no edits; *note* may still hold
+                         a short diagnosis from Claude's reply
     """
-    if not _cursor_sdk_available():
-        return False, ""
-
-    from cursor_sdk import Agent, AgentOptions, LocalAgentOptions
+    if not _ai_available():
+        return "fail", ""
 
     # Trim build output to the last 200 lines to stay within token limits
     lines = build_output.splitlines()
@@ -8829,6 +9133,9 @@ def _ai_fix_build(build_output, rhel_repo, commit_hash, subject,
     else:
         trimmed = build_output
 
+    # Match the Cursor-era Agent.prompt that successfully:
+    #   1) restored missing includes for THIS commit, then
+    #   2) fixed residual trace_call__* from earlier KEEP commits.
     prompt = f"""\
 You are fixing a C build error in a RHEL kernel backport.
 
@@ -8842,55 +9149,135 @@ COMPILER OUTPUT (last 200 lines):
 INSTRUCTIONS:
 1. Read the failing source file(s) mentioned in the errors above.
 2. Diagnose the root cause (missing API, changed function signature,
-   removed struct field, missing include, RHEL-specific difference, etc.).
-3. Apply the MINIMUM fix needed to make the build pass. Prefer
-   RHEL-compatible equivalents of upstream APIs. Do NOT rewrite large
-   sections of code.
-   - If the failure is from the current upstream commit and cannot land
-     on this RHEL tree (e.g. a new #include that does not exist here),
-     undo just that incompatible part so the tree builds. isb will
-     decide whether to omit the commit afterward.
-   - Build failures may also come from earlier commits already on HEAD
-     — fix those too with the same minimum-edit rule.
-4. Do NOT run any shell commands. Do NOT run make or build anything.
-   Only edit the source files that need fixing.
-5. After editing, write a one-line summary of what you changed and why
-   (no markdown).
+   removed struct field, missing include, RHEL-specific difference,
+   residual typo from an earlier KEEP commit, etc.).
+3. Decide whether a faithful backport is possible:
+   - If the upstream change requires headers, helpers, or APIs that do
+     not exist on this RHEL tree (and the only "fix" would be undoing
+     the upstream change — e.g. reverting a new #include back to the
+     old header), do NOT edit any files.  Reply with EXACTLY one line:
+       OMIT: <one-sentence human explanation of why this cannot be
+       backported on this RHEL tree>
+     Example:
+       OMIT: replaced device-id/ishtp.h is not present on this RHEL
+       tree; ishtp_device_id still lives in mod_devicetable.h
+   - Otherwise apply the MINIMUM fix needed to make the build pass.
+     Prefer RHEL-compatible equivalents of upstream APIs.  Do NOT
+     rewrite large sections of code.
+   - ALWAYS fix leftovers from earlier commits already on HEAD when
+     they appear in the errors (e.g. replace trace_call__ishtp_dump
+     with trace_ishtp_dump when the compiler says "did you mean").
+     Fixing a residual is a FIX, not an OMIT.
+   - If the current commit introduced a #include or API that RHEL
+     lacks, undo just that incompatible part (e.g. restore
+     #include <linux/mod_devicetable.h>) so the tree builds; the
+     caller may omit later if nothing functional remains.
+4. Do NOT run any shell commands.  Do NOT run make or build anything.
+   Only edit source files when a real fix is possible (not for OMIT).
+5. After a real fix, write a one-line summary of what you changed and
+   why (no markdown).  Do not use an OMIT: line when you did edit.
 """
 
     model = _select_model(task="fix")
+    sys_prompt = _build_fix_system_prompt()
     try:
-        result = Agent.prompt(
+        out, rc, err = _run_claude_code(
             prompt,
-            AgentOptions(
-                api_key=_get_api_key(),
-                model=model,
-                local=LocalAgentOptions(cwd=rhel_repo),
-            ),
+            cwd=rhel_repo,
+            model=model,
+            allowed_tools=["Read", "Edit", "Write"],
+            permission_mode="acceptEdits",
+            append_system_prompt=sys_prompt or None,
+            bare=True,
         )
+        # One quiet retry on empty flake (EnMaaS / CLI blip) — Cursor
+        # agents often succeeded on a second pass for the same error.
+        if rc != 0 and not (out or "").strip():
+            info("  AI build-fix: empty failure — retrying once ...")
+            out, rc, err = _run_claude_code(
+                prompt,
+                cwd=rhel_repo,
+                model=model,
+                allowed_tools=["Read", "Edit", "Write"],
+                permission_mode="acceptEdits",
+                append_system_prompt=sys_prompt or None,
+                bare=True,
+            )
 
-        # Check if the agent actually modified any tracked files
+        note = ""
+        if out:
+            for ln in out.splitlines():
+                ln = ln.strip()
+                if ln.upper().startswith("OMIT:"):
+                    note = ln
+                    break
+            if not note:
+                for ln in reversed(out.splitlines()):
+                    ln = ln.strip()
+                    if ln:
+                        note = ln
+                        break
+
+        if note.upper().startswith("OMIT:"):
+            # Discard any accidental edits; omit is authoritative.
+            r = git("diff --name-only", cwd=rhel_repo, check=False)
+            if r.stdout.strip():
+                git("checkout -- .", cwd=rhel_repo, check=False)
+            _note_ai_model(model)
+            return "omit", _humanize_ai_omit_note(note)
+
+        if rc != 0:
+            detail = err or f"claude exited {rc}"
+            # Surface a short stderr tail — empty "exited 1" is useless.
+            if err and len(err) > 200:
+                detail = err[:200].rstrip() + "…"
+            info(f"  AI build fix unavailable: {detail}")
+            # Claude died — still try cheap mechanical fixes before
+            # dumping the user into a menu.
+            mech_ok, mech_notes = try_fix_did_you_mean(
+                build_output, rhel_repo)
+            if mech_ok:
+                return "fixed", "; ".join(mech_notes)
+            miss = _staged_introduces_missing_include(
+                rhel_repo, build_output)
+            if miss:
+                return "omit", miss
+            return "fail", note
+
         r = git("diff --name-only", cwd=rhel_repo, check=False)
         changed = [f for f in r.stdout.strip().split("\n") if f]
         if not changed:
-            return False, ""
+            # No edits — try compiler "did you mean" before omit/fail.
+            mech_ok, mech_notes = try_fix_did_you_mean(
+                build_output, rhel_repo)
+            if mech_ok:
+                return "fixed", "; ".join(mech_notes)
+            # Cursor-era unattended skip when the commit clearly cannot
+            # land (missing include it just added, or Claude's diagnosis
+            # says so even without an OMIT: line).
+            miss = _staged_introduces_missing_include(
+                rhel_repo, build_output)
+            if miss:
+                _note_ai_model(model)
+                return "omit", miss
+            if _note_looks_unmergeable(note):
+                _note_ai_model(model)
+                return "omit", _humanize_ai_omit_note(note)
+            return "fail", note
 
         _note_ai_model(model)
-
-        note = ""
-        if result.status == "finished" and result.result:
-            # Extract the last non-empty line as the summary
-            for ln in reversed(result.result.strip().splitlines()):
-                ln = ln.strip()
-                if ln:
-                    note = ln
-                    break
-
-        return True, note or f"AI fix applied to {', '.join(changed)}"
+        return (
+            "fixed",
+            note or f"AI fix applied to {', '.join(changed)}",
+        )
 
     except Exception as e:
         info(f"  AI build fix unavailable: {e}")
-        return False, ""
+        mech_ok, mech_notes = try_fix_did_you_mean(
+            build_output, rhel_repo)
+        if mech_ok:
+            return "fixed", "; ".join(mech_notes)
+        return "fail", ""
 
 
 def diagnose_build_failure(build_output, commit_hash, subject,
@@ -8909,6 +9296,19 @@ def diagnose_build_failure(build_output, commit_hash, subject,
         if ok:
             return True, "; ".join(fix_notes)
         warn("  Rebuild after auto-fix still fails.")
+        build_output = new_output
+
+    # gcc "did you mean" — e.g. residual AI typo trace_call__foo →
+    # trace_foo.  Cheap and often enough to avoid Claude + manual menu.
+    fixed, fix_notes = try_fix_did_you_mean(build_output, rhel_repo)
+    if fixed:
+        tb_label = f" in toolbox '{toolbox_name}'" if toolbox_name else ""
+        with Spinner(f"Rebuilding {subsystem}{tb_label} "
+                     f"(compiler suggestion) ..."):
+            ok, new_output = build_test(rhel_repo, toolbox_name, subsystem)
+        if ok:
+            return True, "; ".join(fix_notes)
+        warn("  Rebuild after did-you-mean fix still fails.")
         build_output = new_output
 
     # Pattern: undeclared identifier / implicit declaration
@@ -9013,9 +9413,9 @@ def _resolved_by_for_ai_provider(provider=None, model=None):
     ``_note_ai_model`` this cherry-pick; pass ``model=""`` to force
     provider-only.
     """
-    provider = (provider or get_config("ai_provider") or "cursor").strip().lower()
-    if provider in ("isb", ""):
-        provider = "cursor"
+    provider = (provider or get_config("ai_provider") or "enmaas").strip().lower()
+    if provider in ("isb", "", "cursor"):
+        provider = "enmaas"
     if model is None:
         model = _primary_ai_model()
     parts = ["isb", provider]
@@ -9046,7 +9446,7 @@ def _infer_resolved_by(conflict_notes, conflict_policy, inscope_conflicted):
 
     Non-interactive isb automation only (AI agent / OOS scoping):
 
-    - Cursor AI Rule / AI build-fix / ``conflict_policy=ai`` →
+    - Claude AI Rule / AI build-fix / ``conflict_policy=ai`` →
       ``isb/<provider>[/<model>]``
     - OOS-only notes under any policy → ``isb/<provider>``
     - Interactive patchpal → None (use Assisted-by: patchpal instead)
@@ -9054,8 +9454,8 @@ def _infer_resolved_by(conflict_notes, conflict_policy, inscope_conflicted):
     """
     text = "\n".join(conflict_notes or [])
     # Prefer explicit AI engine evidence in notes
-    if ("Cursor AI Rule" in text or "AI build-fix" in text
-            or "AI fix:" in text):
+    if ("Claude AI Rule" in text or "Cursor AI Rule" in text
+            or "AI build-fix" in text or "AI fix:" in text):
         return _resolved_by_for_ai_provider()
     # Interactive patchpal → Assisted-by, not Resolved-by (unless isb
     # also authored automated notes such as OOS scoping / config).
@@ -9650,25 +10050,49 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                          "path/mount issue, not a source error — "
                          "skipping AI fix.")
             elif ailog:
-                # AI iterative build-fix loop.  Do not bail early on
-                # "cannot backport" — keep applying minimum fixes
-                # (including undoing the current commit's incompatible
-                # bits *and* repairing leftovers from earlier KEEP
-                # commits).  isb omits via the inapplicable check once
-                # the tree builds, preserving residual prior-commit
-                # fixes across reset.
+                # AI iterative build-fix loop.  Prefer minimum edits
+                # (undo incompatible bits + fix prior-commit leftovers).
+                # If Claude says OMIT, or edits leave nothing functional,
+                # auto-skip without a manual menu (Cursor-era behaviour).
                 ai_fix_ok = False
                 for attempt in range(1, AI_FIX_MAX_RETRIES + 1):
                     info(f"  AI build-fix attempt {attempt}/"
                          f"{AI_FIX_MAX_RETRIES} ...")
                     with Spinner("AI analyzing build error ..."):
-                        ai_edited, ai_note = _ai_fix_build(
+                        ai_action, ai_note = _ai_fix_build(
                             build_output, rhel_repo, commit_hash,
                             subject, subsystem, toolbox_name,
                         )
-                    if not ai_edited:
-                        warn("  AI could not propose a fix.")
-                        break
+                    if ai_action == "omit":
+                        warn("  AI: cannot backport — omitting.")
+                        if ai_note:
+                            info(f"  {ai_note}")
+                            last_ai_build_note = ai_note
+                            conflict_notes.append(
+                                _humanize_ai_omit_note(ai_note)
+                            )
+                        _abandon_cherry_pick_preserving_residuals(
+                            rhel_repo, commit_hash, upstream_repo,
+                            scope_paths, exclude_paths,
+                        )
+                        _cherrypick_repo = None
+                        return "skip", [
+                            _humanize_ai_omit_note(ai_note)
+                            if ai_note else
+                            "AI fix: cannot land on this RHEL tree"
+                        ]
+                    if ai_action != "fixed":
+                        if ai_note:
+                            last_ai_build_note = ai_note
+                            conflict_notes.append(
+                                _humanize_ai_omit_note(ai_note)
+                            )
+                        warn("  AI could not propose a fix"
+                             + (f" ({ai_note})" if ai_note else "")
+                             + ".")
+                        # Cursor kept iterating; a later attempt often
+                        # fixes residuals once the first error clears.
+                        continue
 
                     info(f"  AI fix: {ai_note}")
                     if ai_note:
@@ -9739,6 +10163,24 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                         return "skip", skip_notes
                     pass  # fall through to commit
                 else:
+                    # Exhausted edits — still auto-omit when the tree
+                    # state proves the commit cannot land (Cursor-era
+                    # unattended skip).  OMIT from Claude is handled
+                    # above; this catches fail→retry→still-missing.
+                    miss = _staged_introduces_missing_include(
+                        rhel_repo, build_output)
+                    if miss or _note_looks_unmergeable(last_ai_build_note):
+                        auto_note = miss or _humanize_ai_omit_note(
+                            last_ai_build_note)
+                        warn(f"  AI fix exhausted — omitting "
+                             f"{commit_hash[:12]} (unmergeable on RHEL).")
+                        info(f"  {auto_note}")
+                        _abandon_cherry_pick_preserving_residuals(
+                            rhel_repo, commit_hash, upstream_repo,
+                            scope_paths, exclude_paths,
+                        )
+                        _cherrypick_repo = None
+                        return "skip", [auto_note]
                     if not build_ok:
                         warn("  AI fix exhausted — manual intervention "
                              "needed.")
@@ -9748,18 +10190,165 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                 report_path = os.path.join(output_dir,
                                            "build-failure-report.txt")
                 bad_files = _extract_failing_files(build_output)
+                # Build-fix AI is gated by ailog + provider readiness
+                # (Claude Code CLI + EnMaaS key), not by conflict_policy.
+                # The old "Fix (ai)" label lied when AI was unavailable
+                # and always opened the editor.
+                offer_ai = bool(ailog and _ai_provider_available())
+
+                def _print_build_fail_menu(*, again=False):
+                    print()
+                    if again:
+                        print(f"  {MNU}s{OFF}  Skip   ", end="")
+                        if offer_ai:
+                            print(f"{MNU}f{OFF}  Retry AI   "
+                                  f"{MNU}e{OFF}  Edit   ",
+                                  end="")
+                        else:
+                            print(f"{MNU}f{OFF}  Edit again   ",
+                                  end="")
+                        print(f"{MNU}a{OFF}  Abort")
+                    else:
+                        print(f"  {MNU}s{OFF}  Skip this commit "
+                              f"and continue")
+                        if offer_ai:
+                            print(f"  {MNU}f{OFF}  Retry AI fix")
+                            print(f"  {MNU}e{OFF}  Edit manually "
+                                  f"and retry")
+                        else:
+                            if ailog and conflict_policy == "ai":
+                                if not _find_claude_cli():
+                                    why = "claude CLI not in PATH"
+                                elif not _get_api_key("enmaas"):
+                                    why = "EnMaaS API key not set"
+                                else:
+                                    why = "AI provider unavailable"
+                                warn(f"  AI fix unavailable ({why}) "
+                                     f"— edit or skip.")
+                            print(f"  {MNU}f{OFF}  Edit manually "
+                                  f"and retry")
+                        print(f"  {MNU}a{OFF}  Abort")
+                    print()
+                    print(f"  {BLD}Choice:{OFF} ", end="", flush=True)
+
+                def _try_ai_fix_once():
+                    """One AI edit + rebuild.
+
+                    Returns True if build passes, ``\"omit\"`` if the
+                    commit should be auto-skipped, False to stay in the
+                    menu.
+                    """
+                    nonlocal build_ok, build_output, last_ai_build_note
+                    nonlocal conflict_notes, resolver_engine, resolved_by
+                    with Spinner("AI analyzing build error ..."):
+                        ai_action, ai_note = _ai_fix_build(
+                            build_output, rhel_repo, commit_hash,
+                            subject, subsystem, toolbox_name,
+                        )
+                    if ai_note:
+                        last_ai_build_note = ai_note
+                        conflict_notes.append(
+                            _humanize_ai_omit_note(ai_note)
+                        )
+                    if ai_action == "omit":
+                        warn("  AI: cannot backport — omitting.")
+                        if ai_note:
+                            info(f"  {ai_note}")
+                        return "omit"
+                    if ai_action != "fixed":
+                        warn("  AI could not propose a fix.")
+                        miss = _staged_introduces_missing_include(
+                            rhel_repo, build_output)
+                        if miss or _note_looks_unmergeable(ai_note):
+                            if miss and miss not in conflict_notes:
+                                conflict_notes.append(miss)
+                                last_ai_build_note = miss
+                            return "omit"
+                        return False
+                    info(f"  AI fix: {ai_note}")
+                    git("add -u", cwd=rhel_repo, check=False)
+                    tb = (f" in toolbox '{toolbox_name}'"
+                          if toolbox_name else "")
+                    with Spinner(f"Rebuilding {subsystem}{tb} "
+                                 f"(AI retry) ..."):
+                        if config_changed:
+                            build_ok, build_output = _mkmod_build(
+                                rhel_repo, toolbox_name, subsystem,
+                            )
+                        else:
+                            build_ok, build_output = build_test(
+                                rhel_repo, toolbox_name, subsystem,
+                                clean=True,
+                            )
+                    if build_ok:
+                        status("  AI build-fix succeeded.")
+                        if had_conflict:
+                            resolver_engine = resolver_engine or "ai"
+                            if not resolved_by:
+                                resolved_by = (
+                                    _resolved_by_for_ai_provider())
+                        return True
+                    warn("  Still failing after AI fix.")
+                    miss = _staged_introduces_missing_include(
+                        rhel_repo, build_output)
+                    if miss:
+                        last_ai_build_note = miss
+                        conflict_notes.append(miss)
+                        return "omit"
+                    return False
+
+                def _try_editor_fix():
+                    """Open editor on failing files + rebuild."""
+                    nonlocal build_ok, build_output, bad_files
+                    edit_targets = bad_files or [
+                        f for f in git(
+                            f"diff-tree --no-commit-id "
+                            f"--name-only -r HEAD",
+                            cwd=rhel_repo, check=False,
+                        ).stdout.strip().split("\n") if f
+                    ]
+                    if not edit_targets:
+                        warn("  No files to edit. Choose again.")
+                        return False
+                    editor = _get_editor()
+                    file_args = " ".join(edit_targets)
+                    info(f"  Opening {len(edit_targets)} file(s) "
+                         f"in {editor} ...")
+                    subprocess.run(
+                        f"{editor} {file_args}",
+                        shell=True, cwd=rhel_repo,
+                    )
+                    git("add -u", cwd=rhel_repo, check=False)
+                    print()
+                    tb = (f" in toolbox '{toolbox_name}'"
+                          if toolbox_name else "")
+                    with Spinner(f"Re-building {subsystem}{tb} ..."):
+                        rebuild_ok, rb_output = build_test(
+                            rhel_repo, toolbox_name, subsystem,
+                            clean=True,
+                        )
+                    if rebuild_ok:
+                        status("  Build OK after fix.")
+                        if had_conflict:
+                            conflict_notes.append(
+                                f"build fix applied manually for "
+                                f"{commit_hash[:12]}")
+                        build_ok = True
+                        return True
+                    build_output = rb_output
+                    bad_files = _extract_failing_files(rb_output)
+                    warn("  Still failing.")
+                    if bad_files:
+                        print(f"  Failing: {', '.join(bad_files)}")
+                    return False
+
                 print(f"\n{CAU}=== BUILD FAILED ==={OFF}")
                 print(f"  Commit:      {commit_hash[:12]} {subject}")
                 print(f"  Build error: {INF}{report_path}{OFF}")
                 if bad_files:
                     print(f"  Failing:     {', '.join(bad_files)}")
                 print(f"  Applied:     {applied_count} of {total_count}")
-                print()
-                print(f"  {MNU}s{OFF}  Skip this commit and continue")
-                print(f"  {MNU}f{OFF}  Fix ({conflict_policy}) and retry")
-                print(f"  {MNU}a{OFF}  Abort")
-                print()
-                print(f"  {BLD}Choice:{OFF} ", end="", flush=True)
+                _print_build_fail_menu()
 
                 while True:
                     ch = _getch()
@@ -9781,63 +10370,50 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                     elif ch in ('f', 'F'):
                         print("fix")
                         if conflict_policy == "abort":
-                            warn("  Conflict policy is 'abort' -- aborting.")
+                            warn("  Conflict policy is 'abort' -- "
+                                 "aborting.")
                             git("reset --hard HEAD",
                                 cwd=rhel_repo, check=False)
                             return False, conflict_notes
-
-                        edit_targets = bad_files or [
-                            f for f in git(
-                                f"diff-tree --no-commit-id "
-                                f"--name-only -r HEAD",
-                                cwd=rhel_repo, check=False,
-                            ).stdout.strip().split("\n") if f
-                        ]
-                        if not edit_targets:
-                            warn("  No files to edit. Choose again.")
-                            continue
-
-                        editor = _get_editor()
-                        file_args = " ".join(edit_targets)
-                        info(f"  Opening {len(edit_targets)} file(s) "
-                             f"in {editor} ...")
-                        subprocess.run(
-                            f"{editor} {file_args}",
-                            shell=True, cwd=rhel_repo,
-                        )
-                        # Stage only; commit happens later with the
-                        # formatted GORT message (same as AI build-fix).
-                        git("add -u", cwd=rhel_repo, check=False)
-                        print()
-                        tb = (f" in toolbox '{toolbox_name}'"
-                              if toolbox_name else "")
-                        with Spinner(f"Re-building {subsystem}"
-                                     f"{tb} ..."):
-                            rebuild_ok, rb_output = build_test(
-                                rhel_repo, toolbox_name, subsystem,
-                                clean=True,
+                        if offer_ai:
+                            ai_result = _try_ai_fix_once()
+                            if ai_result == "omit":
+                                _abandon_cherry_pick_preserving_residuals(
+                                    rhel_repo, commit_hash,
+                                    upstream_repo, scope_paths,
+                                    exclude_paths,
+                                )
+                                warn(f"  Skipped {commit_hash[:12]}")
+                                note = (
+                                    _humanize_ai_omit_note(
+                                        last_ai_build_note)
+                                    if last_ai_build_note else
+                                    "AI fix: cannot land on this "
+                                    "RHEL tree"
+                                )
+                                return "skip", [note]
+                            if ai_result:
+                                break
+                            write_build_failure_report(
+                                output_dir, commit_hash, subject,
+                                build_output, rhel_repo,
+                                applied_count, total_count,
+                                scope_paths,
                             )
-                        if rebuild_ok:
-                            status("  Build OK after fix.")
-                            if had_conflict:
-                                conflict_notes.append(
-                                    f"build fix applied manually for "
-                                    f"{commit_hash[:12]}")
-                            break
-                        else:
-                            build_output = rb_output
-                            bad_files = _extract_failing_files(rb_output)
-                            warn("  Still failing.")
-                            if bad_files:
-                                print(f"  Failing: "
-                                      f"{', '.join(bad_files)}")
-                            print()
-                            print(f"  {MNU}s{OFF}  Skip   "
-                                  f"{MNU}f{OFF}  Fix again   "
-                                  f"{MNU}a{OFF}  Abort")
-                            print(f"  {BLD}Choice:{OFF} ",
-                                  end="", flush=True)
+                            bad_files = _extract_failing_files(
+                                build_output)
+                            _print_build_fail_menu(again=True)
                             continue
+                        if _try_editor_fix():
+                            break
+                        _print_build_fail_menu(again=True)
+                        continue
+                    elif ch in ('e', 'E') and offer_ai:
+                        print("edit")
+                        if _try_editor_fix():
+                            break
+                        _print_build_fail_menu(again=True)
+                        continue
                     elif ch in ('a', 'A', '\x03'):
                         print("abort")
                         git("reset --hard HEAD",
