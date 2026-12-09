@@ -4599,6 +4599,37 @@ _OMIT_REASON_NOISE_RE = re.compile(
 )
 
 
+def _ascii_commit_text(text):
+    """Force printable ASCII for commit / Omitted-fix text.
+
+    Kernel and isb commit logs must not carry Unicode arrows, dashes,
+    or smart quotes.  Map common glyphs; drop anything else outside
+    ASCII.
+    """
+    if not text:
+        return ""
+    repl = {
+        "\u2192": "->",  # →
+        "\u2190": "<-",  # ←
+        "\u2194": "<->",  # ↔
+        "\u2014": "--",  # —
+        "\u2013": "-",   # –
+        "\u2026": "...",  # …
+        "\u2018": "'", "\u2019": "'",  # ‘ ’
+        "\u201c": '"', "\u201d": '"',  # “ ”
+        "\u00a0": " ",  # nbsp
+    }
+    out = []
+    for ch in text:
+        if ch in repl:
+            out.append(repl[ch])
+        elif ord(ch) < 128:
+            out.append(ch)
+        else:
+            out.append("?")
+    return "".join(out)
+
+
 def _humanize_ai_omit_note(note):
     """Normalize an AI conflict/build-fix note for Omitted-fix text."""
     n = (note or "").strip()
@@ -4613,7 +4644,7 @@ def _humanize_ai_omit_note(note):
         n = n.split(":", 1)[1].strip()
     if n.lower().startswith("ai fix:"):
         n = n.split(":", 1)[1].strip()
-    return f"AI fix: {n}"
+    return _ascii_commit_text(f"AI fix: {n}")
 
 
 def _omit_reason_from_notes(notes, prefer_files=None):
@@ -4644,7 +4675,7 @@ def _omit_reason_from_notes(notes, prefer_files=None):
         for n in notes or []:
             n = (n or "").strip()
             if n and n != "skipped by user":
-                return n
+                return _ascii_commit_text(n)
         return "omitted"
 
     ai_notes = []
@@ -4655,10 +4686,10 @@ def _omit_reason_from_notes(notes, prefer_files=None):
                 or n.upper().startswith("OMIT:")):
             ai_notes.append(_humanize_ai_omit_note(n))
         elif re.match(r"^[\w./-]+:\s+\S", n) and "Fixes:" not in n:
-            # Per-file conflict AI line — treat as diagnosis
+            # Per-file conflict AI line - treat as diagnosis
             ai_notes.append(_humanize_ai_omit_note(n))
         else:
-            other.append(n)
+            other.append(_ascii_commit_text(n))
 
     if ai_notes:
         if prefer_files:
@@ -4668,7 +4699,7 @@ def _omit_reason_from_notes(notes, prefer_files=None):
                 if any(p in n for p in paths) or any(b in n for b in bases):
                     return n
         return ai_notes[0]
-    return "; ".join(other)
+    return _ascii_commit_text("; ".join(other))
 
 
 def _abandon_cherry_pick_preserving_residuals(
@@ -9038,7 +9069,7 @@ def try_fix_did_you_mean(build_output, rhel_repo):
             fh.write(new_content)
         git(f"add {filepath}", cwd=rhel_repo, check=False)
         fixes_applied.append(
-            f"{filepath}: {wrong} → {right} (compiler suggestion)"
+            f"{filepath}: {wrong} -> {right} (compiler suggestion)"
         )
     return bool(fixes_applied), fixes_applied
 
@@ -9522,7 +9553,11 @@ def format_gort_message(subject, commit_hash, upstream_repo,
     lines.append(f"Upstream status: {upstream_version}")
 
     if conflict_notes or resolved_by:
-        consolidated = _consolidate_conflict_notes(conflict_notes or [])
+        consolidated = [
+            _ascii_commit_text(n)
+            for n in _consolidate_conflict_notes(conflict_notes or [])
+            if n
+        ]
         lines.append("")
         lines.append("Conflicts:")
         for note in consolidated:
@@ -11373,8 +11408,10 @@ def _rewrite_message(msg, jira, upstream_version, signed_off_by, assisted_by,
                      cve="", *, config_snippet=False):
     """Replace metadata fields in an RHEL kernel compliant commit message.
 
-    Preserves conflict notes, upstream commit citation, and body verbatim.
-    Only touches the well-known trailer/header lines.
+    Preserves conflict notes, upstream commit citation, and body structure.
+    Only rewrites the well-known trailer/header lines, then forces
+    printable ASCII so regen clears leftover Unicode (e.g. ``→`` in
+    Conflicts notes from older AI/build-fix runs).
 
     Config-snippet commits always get ``Upstream status: RHEL-only``.
     """
@@ -11427,7 +11464,10 @@ def _rewrite_message(msg, jira, upstream_version, signed_off_by, assisted_by,
             msg = re.sub(r'^(Signed-off-by:)',
                          f'Assisted-by: {assisted_by}\n\\1',
                          msg, count=1, flags=re.MULTILINE)
-    return msg
+    # Always scrub Unicode from the final message (Conflicts notes,
+    # AI omit text, and any copied trailers).  Kernel commit logs are
+    # ASCII-only for this workflow.
+    return _ascii_commit_text(msg)
 
 
 def _rebuild_config_commit_message(rhel_repo, commit_hash, jira, cve,
