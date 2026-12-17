@@ -218,20 +218,27 @@ def ensure_user_config(session=None):
 
 
 def apply_user_config_to_args(args):
-    """Fill unset CLI/session args from user config."""
+    """Apply stable user-config prefs onto args.
+
+    Conflict/build policy, ailog, and editor live in Config and must
+    win over a stale ``.backport/session.json`` value.  Otherwise a
+    prior auto-default of ``ai`` keeps driving resolve even after the
+    user sets Conflict policy to patchpal in Config.
+    """
     ensure_user_config(_session)
-    if getattr(args, "conflict_policy", None) is None:
-        pol = get_config("conflict_policy")
-        if pol in CONFLICT_POLICIES:
-            args.conflict_policy = pol
-    if getattr(args, "build_policy", None) is None:
-        bp = get_config("build_policy")
-        if bp in BUILD_POLICIES:
-            args.build_policy = bp
-    if getattr(args, "ailog", None) is None:
-        val = get_config("ailog")
-        if val is not None:
-            args.ailog = bool(val)
+    pol = get_config("conflict_policy")
+    if pol in CONFLICT_POLICIES:
+        args.conflict_policy = pol
+    elif getattr(args, "conflict_policy", None) is None:
+        pass  # leave None for capability-based auto later
+    bp = get_config("build_policy")
+    if bp in BUILD_POLICIES:
+        args.build_policy = bp
+    elif getattr(args, "build_policy", None) is None:
+        pass
+    val = get_config("ailog")
+    if val is not None:
+        args.ailog = bool(val)
     if not getattr(args, "assisted_by", None):
         ab = get_config("assisted_by") or ""
         if ab:
@@ -240,11 +247,12 @@ def apply_user_config_to_args(args):
         sob = get_config("signed_off_by") or ""
         if sob:
             args.signed_off_by = sob
-    if getattr(args, "editor", None) is None:
-        ed = get_config("editor")
-        if ed:
-            args.editor = ed
-            _session["editor"] = ed
+    ed = get_config("editor")
+    if ed:
+        args.editor = ed
+        _session["editor"] = ed
+    elif getattr(args, "editor", None) is None:
+        pass
 
 
 def _enmaas_env_candidates(configured_env=None):
@@ -2529,26 +2537,31 @@ def _scope_submenu(scope_paths, params, session):
 
 
 def _sync_config_into_params(params):
-    """Push user-config preferences into the live params dict."""
+    """Push user-config preferences into the live params + session."""
     ensure_user_config(_session)
     pol = get_config("conflict_policy")
     if pol in CONFLICT_POLICIES:
         params["conflict_policy"] = pol
+        _session["conflict_policy"] = pol
     bp = get_config("build_policy")
     if bp in BUILD_POLICIES:
         params["build_policy"] = bp
+        _session["build_policy"] = bp
     ed = get_config("editor")
     if ed:
         params["editor"] = ed
         _session["editor"] = ed
     if get_config("ailog") is not None:
         params["ailog"] = bool(get_config("ailog"))
+        _session["ailog"] = bool(get_config("ailog"))
     sob = get_config("signed_off_by") or ""
     if sob:
         params["signed_off_by"] = sob
+        _session["signed_off_by"] = sob
+    # Assisted-by: always mirror Config (including cleared "").
     ab = get_config("assisted_by") or ""
-    if ab:
-        params["assisted_by"] = ab
+    params["assisted_by"] = ab
+    _session["assisted_by"] = ab
 
 
 def _prompt_api_key_setup():
@@ -2731,6 +2744,12 @@ def show_config_menu(params):
             nxt = vals[(idx + 1) % len(vals)]
             set_config(field, nxt)
             save_user_config()
+            # Live params + session must track Config immediately —
+            # otherwise the cherry-pick loop keeps the stale policy
+            # (e.g. ai) until a later _sync_config_into_params.
+            params[field] = nxt
+            _session[field] = nxt
+            _save()
             if field == "conflict_policy":
                 plabel = CONFLICT_POLICY_LABELS.get(nxt, nxt)
                 status(f"  {label}: {plabel}")
@@ -2746,8 +2765,13 @@ def show_config_menu(params):
         if ftype == "toggle":
             set_config(field, not bool(get_config(field)))
             save_user_config()
-            state = "on" if get_config(field) else "off"
-            status(f"  {label}: {state}")
+            state = bool(get_config(field))
+            if field in params:
+                params[field] = state
+            if field in SESSION_FIELDS:
+                _session[field] = state
+                _save()
+            status(f"  {label}: {'on' if state else 'off'}")
             continue
 
         if ftype == "modellist":
@@ -2827,7 +2851,8 @@ def show_confirmation_menu(params):
         mark = f"{CAU}*{OFF}"
         print(f"  {MNU}P{OFF}{mark}{'Scope paths':<18s}: "
               f"{INF}{scope_summary}{OFF}")
-        print(f"  {MNU}C{OFF}  {'Config':<18s}: "
+        # One-space mark (same column as non-requisite fields / P*)
+        print(f"  {MNU}C{OFF} {'Config':<18s}: "
               f"{INF}{_config_summary_line()}{OFF}")
         print(f"    {'─' * 50}")
 
@@ -8219,7 +8244,7 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
             git(f"add {cf}", cwd=rhel_repo, check=False)
             oos_excluded.append(cf)
 
-        elif not cf.startswith(in_scope_prefixes):
+        elif not in_scope_prefixes or not cf.startswith(in_scope_prefixes):
             exists_in_head = git(
                 f"cat-file -e HEAD:{cf}", cwd=rhel_repo, check=False
             ).returncode == 0
@@ -8249,6 +8274,21 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
         elif conflict_policy == "abort":
             die(f"Conflict in {cf} and --conflict-policy=abort. "
                 f"Aborting cherry-pick.")
+
+    # Always say what happened -- treewide commits often conflict only
+    # outside scope; patchpal/edit/ai then correctly do nothing.
+    n_unmerged = len(unmerged_paths)
+    n_oos = len(oos_excluded)
+    n_inscope = len(in_scope_deferred)
+    info(f"  Conflicts: {n_unmerged} unmerged "
+         f"({n_inscope} in-scope, {n_oos} out-of-scope)")
+    if n_oos and not n_inscope:
+        info("  Out-of-scope conflicts auto-resolved "
+             "(kept RHEL / dropped new files); "
+             "no in-scope markers for "
+             f"{CONFLICT_POLICY_LABELS.get(conflict_policy, conflict_policy)}")
+    elif n_oos:
+        info(f"  Auto-resolved {n_oos} out-of-scope conflict(s)")
 
     inscope_conflicted = []
     if in_scope_deferred:
@@ -9671,9 +9711,14 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
         resolver_engine = None
 
         if had_conflict and not _skip_resolve:
-            # patchpal/edit take over the TTY after analysis — keep a
+            # Make the active policy obvious — Config vs stale session
+            # used to silently keep "ai" after the user picked patchpal.
+            pol_label = CONFLICT_POLICY_LABELS.get(
+                conflict_policy, conflict_policy)
+            info(f"  Conflict policy: {pol_label}")
+            # patchpal/edit take over the TTY after analysis - keep a
             # static phase line there.  ai/abort block for a long time
-            # (Cursor agent, treewide OOS walk); always show a spinner.
+            # (Claude agent, treewide OOS walk); always show a spinner.
             if conflict_policy in ("patchpal", "edit"):
                 status("  Resolving conflicts ...")
                 conflict_notes, oos_conflict_count, inscope_conflicted = \
@@ -12462,11 +12507,20 @@ def main():
     branch = (args.branch
               or _session.get("branch")
               or _sub_base)
-    output_dir = args.output_dir or os.path.join(
+    # Prefer CLI, then the session value set via Parameters / New
+    # session (key 9).  Do not recompute the default from subsystem on
+    # every invoke -- that discarded a custom output_dir after N/restart.
+    _default_out = os.path.join(
         os.path.dirname(rhel_repo), "backports",
         str(args.rhel),
         _sub_base,
     )
+    output_dir = (args.output_dir
+                  or _session.get("output_dir")
+                  or _default_out)
+    if output_dir != _session.get("output_dir"):
+        _session["output_dir"] = output_dir
+        _save()
     toolbox_name = args.toolbox
     if not toolbox_name:
         toolbox_name = _resolve_toolbox(args.rhel, args.build_policy)
@@ -12614,10 +12668,15 @@ def main():
     while _step_loop:
         _step_loop = False
 
-        # isb file: KEEP list is authoritative — skip Parameters menu
+        # isb file: KEEP list is authoritative - skip Parameters menu
         # and go straight to cherry-pick with the saved session.
         if not args.yes and args.command != "file":
             show_confirmation_menu(params)
+        else:
+            # -y / file mode skips the menu (and its sync-on-Go).
+            # Still pull Config so conflict_policy is not a stale
+            # session "ai" after the user set patchpal in Config.
+            _sync_config_into_params(params)
 
         scope_paths = params["scope_paths"]
         conflict_policy = params["conflict_policy"]
