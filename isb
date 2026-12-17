@@ -2980,15 +2980,25 @@ def show_confirmation_menu(params):
             continue
 
         elif ch == 'p':
-            base_commit = _session.get("_base_commit")
             out_dir = params.get("output_dir", "")
-            if not base_commit and out_dir:
-                st = load_state(out_dir)
-                if st:
-                    base_commit = st.get("base_commit")
+            st = load_state(out_dir) if out_dir else None
+            saved_base = (_session.get("_base_commit")
+                          or ((st or {}).get("base_commit") if st else "")
+                          or "")
+            cached = _session.get("_cached") or {}
+            keep_list = [tuple(x) for x in cached.get("keep", [])]
+            head_now = _head_hash(_session_repo)
+            base_commit = _resolve_series_base(
+                _session_repo, saved_base, head_now, keep_list)
             if not base_commit:
                 warn("  No backport in progress -- nothing to regenerate.")
                 continue
+            if base_commit != saved_base:
+                _session["_base_commit"] = base_commit
+                if out_dir:
+                    _save_progress(out_dir, (st or {}).get("next_idx", 0),
+                                   base_commit, _session_repo)
+                _save()
             sob = params.get("signed_off_by", "")
             if not sob:
                 try:
@@ -3004,7 +3014,6 @@ def show_confirmation_menu(params):
                 continue
             _params_to_session(params)
             _save()
-            cached = _session.get("_cached") or {}
             omit_list = [tuple(x) for x in cached.get("omit", [])]
             regen_patches(
                 _session_repo, out_dir, base_commit,
@@ -3550,13 +3559,13 @@ def _rhel_cited_upstream_shorts(rhel_repo, since_date=None):
 
 def seek_fixes_for_keep(keep, omit, upstream_repo, rhel_repo, scope_paths,
                         exclude_paths=None, *, update_keep=True):
-    """Find Fixes: dependents of KEEP commits (patchreview-style).
+    """Find Fixes: dependents of KEEP commits (review-tool style).
 
     Uses **one** upstream ``git log --grep='^Fixes:'`` since the oldest
     KEEP commit date, then matches Fixes: trailers against KEEP hashes.
     Out-of-scope (or in-scope-but-not-in-file) hits go to *omit* for
-    Omitted-fix / patchreview — intentionally, so reviewers see why a
-    Fixes: of KEEP was considered and why it was not backported.
+    Omitted-fix / review tools - intentionally, so reviewers see why
+    a Fixes: of KEEP was considered and why it was not backported.
     In-scope hits append to *keep* only when *update_keep* is True.
 
     Returns updated (keep, omit).
@@ -3668,14 +3677,14 @@ def seek_fixes_for_keep(keep, omit, upstream_repo, rhel_repo, scope_paths,
                 omit.append(entry)
             else:
                 # Intentional: out-of-scope Fixes: of KEEP still go
-                # into Omitted-fixes so patchreview does not report
-                # them as Missing Fix — say that in plain language.
+                # into Omitted-fixes so review tools do not report
+                # them as Missing Fix - say that in plain language.
                 entry = (
                     fh, fsubj,
                     f"Listed because its Fixes: trailer cites KEEP "
                     f"commit {kh[:12]} ({ksubj}); recorded here so "
-                    f"patchreview does not flag a Missing Fix. Not "
-                    f"backported — does not touch {scope_label}",
+                    f"review tools do not flag a Missing Fix. Not "
+                    f"backported -- does not touch {scope_label}",
                 )
                 added_omit.append(entry)
                 omit.append(entry)
@@ -10712,7 +10721,7 @@ def _resume_stale_reason(rhel_repo, state, keep_len):
             return None
         if _is_ancestor(current, saved_head, rhel_repo):
             return (f"HEAD ({current[:12]}) is behind saved progress "
-                    f"({saved_head[:12]}). External reset detected — "
+                    f"({saved_head[:12]}). External reset detected - "
                     f"starting fresh.")
         return (f"HEAD diverged from saved progress "
                 f"({saved_head[:12]}). Starting fresh.")
@@ -10721,9 +10730,59 @@ def _resume_stale_reason(rhel_repo, state, keep_len):
     # recorded base is no longer on HEAD's history.
     if saved_base and not _is_ancestor(saved_base, current, rhel_repo):
         return (f"Saved base ({saved_base[:12]}) is not an ancestor of "
-                f"HEAD ({current[:12] or '?'}). External reset detected — "
+                f"HEAD ({current[:12] or '?'}). External reset detected - "
                 f"starting fresh.")
     return None
+
+
+def _infer_series_base_from_keep(rhel_repo, keep):
+    """Infer series base as parent of the first KEEP backport on HEAD.
+
+    Finds the oldest commit on HEAD whose message cites the first KEEP
+    upstream hash, then returns its parent.  That restores the pre-series
+    tip when ``_base_commit`` was wrongly overwritten with the series tip
+    after a completed run.
+    """
+    if not keep:
+        return ""
+    first = (keep[0][0] or "")[:12]
+    if len(first) < 12:
+        return ""
+    r = git(f"log --reverse --format=%H --grep={shlex.quote(first)}",
+            cwd=rhel_repo, check=False)
+    if r.returncode != 0 or not r.stdout.strip():
+        return ""
+    first_rhel = r.stdout.strip().split("\n", 1)[0].strip()
+    if not first_rhel:
+        return ""
+    # Confirm the hit is on HEAD's history
+    if not _is_ancestor(first_rhel, _head_hash(rhel_repo), rhel_repo):
+        return ""
+    pr = git(f"rev-parse {first_rhel}^", cwd=rhel_repo, check=False)
+    if pr.returncode != 0:
+        return ""
+    return pr.stdout.strip()
+
+
+def _resolve_series_base(rhel_repo, saved_base, head, keep=None):
+    """Return the git tip *before* this backport series.
+
+    Prefer a persisted base that is a proper ancestor of *head* (and not
+    equal to *head*).  If the saved value was clobbered to the series tip,
+    infer from the first KEEP citation on HEAD.  Last resort: *head*
+    (true first run with nothing applied yet).
+    """
+    head = head or _head_hash(rhel_repo)
+    if (saved_base and saved_base != head
+            and _is_ancestor(saved_base, head, rhel_repo)):
+        return saved_base
+    inferred = _infer_series_base_from_keep(rhel_repo, keep or [])
+    if inferred and inferred != head:
+        if saved_base and saved_base == head:
+            info(f"  Restored series base {inferred[:12]} "
+                 f"(saved base was the series tip)")
+        return inferred
+    return head or saved_base or ""
 
 
 def _review_commits(keep, omit, keep_path, omit_path, output_dir):
@@ -11646,24 +11705,45 @@ def regen_patches(rhel_repo, output_dir, base_commit,
     Config-snippet commits are rewritten with Upstream status: RHEL-only
     and a config-only body (no backport/bisectability wording).
     Recreates patches/, Omitted-fixes, and mr-description.txt.
-    Re-seeks Fixes: dependents into omit (KEEP unchanged) so patchreview
-    does not report Missing Fix for out-of-scope dependents.
+    Re-seeks Fixes: dependents into omit (KEEP unchanged) so review
+    tools do not report Missing Fix for out-of-scope dependents.
     """
     header("Regenerating backport series")
+
+    # Re-resolve base if a completed run clobbered it to HEAD tip.
+    cached = (_session or {}).get("_cached") or {}
+    cached_keep = [tuple(x) for x in cached.get("keep", [])]
+    head_now = _head_hash(rhel_repo)
+    fixed_base = _resolve_series_base(
+        rhel_repo, base_commit, head_now, cached_keep)
+    if fixed_base and fixed_base != base_commit:
+        info(f"  Series base corrected: {base_commit[:12]} -> "
+             f"{fixed_base[:12]}")
+        base_commit = fixed_base
 
     r = git(f"rev-list --reverse {base_commit}..HEAD",
             cwd=rhel_repo, check=False)
     if r.returncode != 0:
         warn(f"Cannot list commits from {base_commit[:12]}..HEAD "
-             f"— base commit may be stale.")
+             f"- base commit may be stale.")
         return 0
     commits = [c for c in r.stdout.strip().split("\n") if c]
     if not commits:
         warn("No commits found since base -- nothing to regenerate.")
         return 0
 
+    # Guard against a wrong base walking thousands of unrelated commits.
+    keep_n = len(cached_keep)
+    if keep_n and len(commits) > max(50, keep_n * 5):
+        die(f"Regen refuses to rewrite {len(commits)} commits in "
+            f"{base_commit[:12]}..HEAD while KEEP has only {keep_n} "
+            f"entries.  Series base is wrong -- fix "
+            f".backport/session.json _base_commit (parent of the "
+            f"first backport) or re-run from a clean tip.")
+
+    info(f"  Series base: {base_commit[:12]}")
     info(f"  Rewriting {len(commits)} commit(s) via "
-         f"format-patch → reset → am ...")
+         f"format-patch -> reset -> am ...")
     if cve:
         info(f"    CVE:             {cve}")
     info(f"    JIRA:            {jira}")
@@ -11702,20 +11782,43 @@ def regen_patches(rhel_repo, output_dir, base_commit,
         status(f"  Resetting to base {base_commit[:12]} ...")
         git(f"reset --hard {base_commit}", cwd=rhel_repo)
 
+        # Never put thousands of paths on one shell command line
+        # (ARG_MAX / "Argument list too long").  Batch argv to git am
+        # without shell=True.
+        am_batch = 80
+        am_rc = 0
+        am_err = ""
         with Spinner(f"git am {len(patch_files)} rewritten patches") as sp:
+            applied = 0
             sp.progress(f"0/{len(patch_files)} applied")
-            # Apply in sorted order (0011-, 0012-, ...)
-            am_cmd = "git am --3way -- " + " ".join(
-                shlex.quote(p) for p in patch_files)
-            r = run(am_cmd, cwd=rhel_repo, check=False)
-            if r.returncode == 0:
-                sp.progress(f"{len(patch_files)}/{len(patch_files)} applied")
-        if r.returncode != 0:
-            warn("git am failed — restoring previous HEAD ...")
+            for start in range(0, len(patch_files), am_batch):
+                batch = patch_files[start:start + am_batch]
+                try:
+                    r = subprocess.run(
+                        ["git", "am", "--3way", "--", *batch],
+                        cwd=rhel_repo,
+                        env=_subprocess_env(rhel_repo),
+                        capture_output=True,
+                        text=True,
+                    )
+                except OSError as exc:
+                    am_rc = 1
+                    am_err = f"git am could not start: {exc}"
+                    break
+                if r.returncode != 0:
+                    am_rc = r.returncode
+                    am_err = (r.stderr or r.stdout or "").strip()
+                    break
+                applied += len(batch)
+                sp.progress(f"{applied}/{len(patch_files)} applied")
+        if am_rc != 0:
+            if am_err:
+                for ln in am_err.splitlines()[-20:]:
+                    warn(f"  {ln}")
+            warn("git am failed - restoring previous HEAD ...")
             git("am --abort", cwd=rhel_repo, check=False)
             git(f"reset --hard {orig_head}", cwd=rhel_repo, check=False)
-            die("Regen aborted; branch restored to pre-regen HEAD. "
-                f"See git am output above.")
+            die("Regen aborted; branch restored to pre-regen HEAD.")
 
         status(f"  Re-applied {len(patch_files)} commit(s).")
     finally:
@@ -11782,6 +11885,40 @@ def regen_patches(rhel_repo, output_dir, base_commit,
 # Phase 5: output generation
 # ---------------------------------------------------------------------------
 
+def _scrub_omit_reason(reason):
+    """ASCII-scrub an omit reason; drop legacy tool-name wording."""
+    body = _ascii_commit_text((reason or "").strip())
+    if not body:
+        return ""
+    # Soft-strip common SKIP / Recommendation prefixes for readability
+    if body.upper().startswith("RECOMMENDATION:"):
+        body = body.split(":", 1)[1].strip()
+    # Older sessions named specific review tools; keep wording generic.
+    body = re.sub(
+        r"\b(?:patchreview|mr-review|mr_review)\b",
+        "review tools",
+        body,
+        flags=re.I,
+    )
+    # "patchreview does" -> "review tools do"
+    body = re.sub(r"\breview tools does\b", "review tools do", body,
+                  flags=re.I)
+    body = re.sub(r"\s+", " ", body).strip()
+    return body
+
+
+def _scrub_omit_list(omit_list):
+    """Return omit tuples with ASCII-scrubbed subjects and reasons."""
+    out = []
+    for h, subject, reason in (omit_list or []):
+        out.append((
+            h,
+            _ascii_commit_text((subject or "").strip()),
+            _scrub_omit_reason(reason),
+        ))
+    return out
+
+
 def _format_omitted_fix_entry(commit_hash, subject, reason, width=80):
     """Format one Omitted-fix block for Omitted-fixes / MR text.
 
@@ -11792,16 +11929,13 @@ def _format_omitted_fix_entry(commit_hash, subject, reason, width=80):
                      indented explanation wrapping at eighty columns...
     """
     short = (commit_hash or "")[:12]
-    subj = (subject or "").strip() or short
+    subj = _ascii_commit_text((subject or "").strip()) or short
     header = f"Omitted-fix: {short}: {subj}"
     # Match Omitted-fixes.proposed: indent under "Omitted-fix: "
     indent = " " * len("Omitted-fix: ")
     lines = [header]
-    body = (reason or "").strip()
+    body = _scrub_omit_reason(reason)
     if body:
-        # Soft-strip common SKIP / Recommendation prefixes for readability
-        if body.upper().startswith("RECOMMENDATION:"):
-            body = body.split(":", 1)[1].strip()
         wrapped = textwrap.wrap(
             body, width=width,
             initial_indent=indent,
@@ -11872,7 +12006,16 @@ def generate_output(rhel_repo, output_dir, base_commit, omit_list,
     print(f"  {INF}{patches_dir}{OFF}")
     print(f"{STA}{'=' * 74}{OFF}\n")
 
-    omits = _omit_list_for_output(output_dir, omit_list)
+    omits = _scrub_omit_list(_omit_list_for_output(output_dir, omit_list))
+    # Persist scrubbed reasons so the next regen / file edit sees them.
+    omit_file = os.path.join(output_dir, "omit_commits.txt")
+    if omits or os.path.isfile(omit_file):
+        keep_file = os.path.join(output_dir, "keep_commits.txt")
+        _write_commit_list(keep_file, [], omit_file, omits, write_keep=False)
+    if (_session is not None
+            and (_session.get("_cached") or {}).get("omit") is not None):
+        _session["_cached"]["omit"] = [list(x) for x in omits]
+        _save()
 
     omitted_path = os.path.join(output_dir, "Omitted-fixes")
     with open(omitted_path, "w") as fh:
@@ -12774,7 +12917,7 @@ def main():
             # KEEP file is authoritative for cherry-pick, but still seek
             # Fixes: dependents so out-of-scope (and in-scope-not-in-file)
             # fixes land in omit_commits.txt / Omitted-fix for
-            # patchreview — otherwise they show up as Missing Fix.
+            # review tools - otherwise they show up as Missing Fix.
             keep, omit = seek_fixes_for_keep(
                 keep, omit, upstream_repo, rhel_repo, scope_paths,
                 exclude_paths=args.exclude or None,
@@ -12952,24 +13095,32 @@ def main():
                         f"{r.stderr.strip()}")
                 info(f"Created and checked out branch '{branch}'")
 
-        base_commit = git("rev-parse HEAD",
-                          cwd=rhel_repo).stdout.strip()
+        head_now = git("rev-parse HEAD",
+                       cwd=rhel_repo).stdout.strip()
 
         # Auto-resume from saved state
         start_idx = 0
-        state = load_state(output_dir)
-        if state and state.get("next_idx", 0) > 0:
+        state = load_state(output_dir) or {}
+        saved_base = (state.get("base_commit")
+                      or _session.get("_base_commit")
+                      or "")
+        # Never treat the series tip as the series base.  A prior bug
+        # overwrote base with HEAD after "Previous run completed".
+        base_commit = _resolve_series_base(
+            rhel_repo, saved_base, head_now, keep)
+
+        if state.get("next_idx", 0) > 0:
             saved_idx = state["next_idx"]
-            saved_base = state.get("base_commit", "")
             stale_reason = _resume_stale_reason(
                 rhel_repo, state, len(keep))
 
             if stale_reason:
                 warn(stale_reason)
+                # Keep resolved series base -- do NOT save HEAD tip here.
                 _save_progress(output_dir, 0, base_commit, rhel_repo)
             else:
                 start_idx = saved_idx
-                base_commit = saved_base or base_commit
+                # Resume must keep the persisted base, re-resolved above.
                 status(f"Resuming from commit "
                        f"{start_idx + 1}/{len(keep)}")
 

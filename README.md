@@ -38,12 +38,12 @@ RHEL-compliant commit messages suitable for merge requests.
   commit is skipped (already present or unmergeable), not kept as a
   comment-only backport.
 - **Fixes: seek** : after KEEP/OMIT classification, isb searches upstream
-  for commits that `Fixes:` a KEEP hash (same idea as patchreview).
+  for commits that `Fixes:` a KEEP hash (same idea as review tools).
   Out-of-scope dependents are still listed in `Omitted-fixes` / the MR
-  (so patchreview does not report Missing Fix) as
+  (so review tools do not report Missing Fix) as
   `Omitted-fix: <12-char>: summary` plus a ≤80-col explanation:
   “Listed because its Fixes: trailer cites KEEP commit …; recorded
-  here so patchreview does not flag a Missing Fix. Not backported —
+  here so review tools do not flag a Missing Fix. Not backported --
   does not touch \<subsystem\>.” In-scope dependents that Phase 2
   missed are added to KEEP.
 - **Inapplicable omit** : before resolving conflicts, isb compares
