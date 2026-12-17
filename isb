@@ -2553,10 +2553,12 @@ def _sync_config_into_params(params):
 
 def _prompt_api_key_setup():
     """Interactive API key configuration (never echoes the secret)."""
+    default_path = (get_config("ai_api_key_file")
+                    or os.path.join(_USER_API_KEYS_DIR, "enmaas"))
     print(f"\n  Current: {INF}{_api_key_status()}{OFF}")
-    print(f"  {MNU}1{OFF}  Paste key → save to "
-          f"~/.config/isb/api-keys/enmaas (mode 600)")
-    print(f"  {MNU}2{OFF}  Set key file path")
+    print(f"  {MNU}1{OFF}  Paste key → save to a file path you choose "
+          f"(default {default_path}, mode 600)")
+    print(f"  {MNU}2{OFF}  Set key file path (without pasting)")
     print(f"  {MNU}3{OFF}  Set env var name "
           f"(default ENMAAS_API_KEY)")
     print(f"  {MNU}4{OFF}  Clear file path from config")
@@ -2566,6 +2568,13 @@ def _prompt_api_key_setup():
     print(ch)
     if ch == '1':
         try:
+            path_in = input(
+                f"  Key file path [{default_path}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+        path = os.path.expanduser(path_in or default_path)
+        try:
             key = getpass.getpass("  Paste API key (hidden): ").strip()
         except (EOFError, KeyboardInterrupt):
             print()
@@ -2573,7 +2582,7 @@ def _prompt_api_key_setup():
         if not key:
             warn("  Empty key — cancelled.")
             return
-        path = _write_api_key_file(key)
+        path = _write_api_key_file(key, path=path)
         # Also export for this process so Claude Code works immediately
         env_name = get_config("ai_api_key_env") or "ENMAAS_API_KEY"
         os.environ[env_name] = key
@@ -2581,10 +2590,11 @@ def _prompt_api_key_setup():
         os.environ["ANTHROPIC_API_KEY"] = key
         status(f"  Saved key to {path} (mode 600)")
     elif ch == '2':
-        cur = get_config("ai_api_key_file") or ""
+        cur = get_config("ai_api_key_file") or default_path
         val = input(f"  Key file path [{cur}]: ").strip()
-        if val:
-            set_config("ai_api_key_file", os.path.expanduser(val))
+        if val or cur:
+            set_config("ai_api_key_file",
+                       os.path.expanduser(val or cur))
             save_user_config()
             status(f"  ai_api_key_file = {get_config('ai_api_key_file')}")
     elif ch == '3':
@@ -2599,7 +2609,6 @@ def _prompt_api_key_setup():
         save_user_config()
         status("  Cleared ai_api_key_file from config "
                "(env var still used if set).")
-
 
 def show_config_menu(params):
     """Edit stable preferences stored in ~/.config/isb/config.json.

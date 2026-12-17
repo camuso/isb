@@ -238,10 +238,8 @@ following (first match wins):
    `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY` (also honored by Claude
    Code). Config may rename the preferred env via `ai_api_key_env`.
 2. **Configured key file** — path in `~/.config/isb/config.json` as
-   `ai_api_key_file` (set via Config → `k`).
-3. **Default key file** — `~/.config/isb/api-keys/enmaas` with mode
-   `0600` (directory `0700`). This is the **shared** recommended path
-   for both **isb** and **`mkstatus -E`** — store the key once here.
+   `ai_api_key_file` (set via Config → `k`). Example:
+   `~/.config/api-keys/enmaas` with mode `0600` (directory `0700`).
 
 The secret is **never** written into `config.json`. Storing a personal
 key under `~/.config` with `chmod 600` is the expected baseline; you may
@@ -249,7 +247,8 @@ also keep the canonical copy in Bitwarden (or another vault) and export
 or write the file when needed.
 
 **Easiest path:** in the isb Parameters menu press `C` → `k` → paste the
-key. isb writes `~/.config/isb/api-keys/enmaas` with mode `0600` and
+key. isb prompts for the key file path (example
+`~/.config/api-keys/enmaas`), writes the file with mode `0600`, and
 records only that path in `config.json`.
 
 Manual setup:
@@ -258,16 +257,39 @@ Manual setup:
    (e.g. Anthropic’s `claude-code` dnf package).
 2. Create an EnMaaS API key from the EnMaaS / P&GE tooling portal
    (see the EnMaaS page on The Source).
-3. Either paste via Config (`C` → `k`), or:
+3. Either paste via Config (`C` → `k`), or write a key file:
 
    ```sh
-   mkdir -p -m 700 ~/.config/isb/api-keys
-   read -sp "EnMaaS API key: " key && printf '%s\n' "$key" > ~/.config/isb/api-keys/enmaas
-   chmod 600 ~/.config/isb/api-keys/enmaas
-   # Optional: also export for other tools (mkstatus -E, etc.)
-   export ENMAAS_API_KEY="$(cat ~/.config/isb/api-keys/enmaas)"
-   export ANTHROPIC_BASE_URL="https://api.enmaas.devshift.net"
+   mkdir -p -m 700 ~/.config/api-keys
+   read -sp "EnMaaS API key: " key && printf '%s\n' "$key" > ~/.config/api-keys/enmaas
+   chmod 600 ~/.config/api-keys/enmaas
    ```
+
+### Exporting environment variables
+
+isb can read the key from the file above **or** from the environment.
+Claude Code also expects Anthropic-compatible vars and the EnMaaS
+gateway URL. For the **current shell**:
+
+```sh
+export ENMAAS_API_KEY="$(cat ~/.config/api-keys/enmaas)"
+export ANTHROPIC_AUTH_TOKEN="$ENMAAS_API_KEY"
+export ANTHROPIC_API_KEY="$ENMAAS_API_KEY"
+export ANTHROPIC_BASE_URL="https://api.enmaas.devshift.net"
+```
+
+To persist across logins, append the same lines to `~/.bashrc` (or a
+file you `source` from it). Prefer the key **file** plus these exports
+only when you want Claude Code / other CLIs to see the token without
+reading the file themselves. Do not commit the key or put it in a
+shared dotfiles repo.
+
+| Variable | Role |
+|----------|------|
+| `ENMAAS_API_KEY` | Preferred by isb |
+| `ANTHROPIC_AUTH_TOKEN` | Claude Code auth token |
+| `ANTHROPIC_API_KEY` | Alternate Anthropic-compatible key name |
+| `ANTHROPIC_BASE_URL` | EnMaaS gateway (`https://api.enmaas.devshift.net`) |
 
 Model preference lists (analysis vs fix) are edited in Config (`m` / `f`).
 isb picks the first listed model present in EnMaaS `/v1/models` when

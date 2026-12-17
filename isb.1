@@ -531,17 +531,12 @@ in
 .I ~/.config/isb/config.json
 (set via Config \(em
 .BR k ).
-.TP
-.B 3. Default key file
-.I ~/.config/isb/api-keys/enmaas
+Example:
+.I ~/.config/api-keys/enmaas
 with mode
 .B 0600
 (directory
 .BR 0700 ).
-This is the recommended fixed path for machine-local storage and is
-shared with
-.B mkstatus \-E
-so one file serves both tools.
 .PP
 The secret is never written into
 .IR config.json .
@@ -550,26 +545,56 @@ A personal key under
 with mode 0600 is the expected baseline; Bitwarden or another vault may
 hold the canonical copy if you prefer.
 .PP
-To set up the default file:
+Example key file setup:
 .RS
 .nf
 # Install Claude Code so `claude` is on PATH
 # Create an EnMaaS key from the P&GE EnMaaS portal (The Source)
 
-mkdir -p -m 700 ~/.config/isb/api-keys
-printf '%s\\n' "your-key-here" > ~/.config/isb/api-keys/enmaas
-chmod 600 ~/.config/isb/api-keys/enmaas
-
-# Optional: also export for other tools (mkstatus -E, etc.)
-export ENMAAS_API_KEY="$(cat ~/.config/isb/api-keys/enmaas)"
-export ANTHROPIC_BASE_URL="https://api.enmaas.devshift.net"
+mkdir -p -m 700 ~/.config/api-keys
+printf '%s\\n' "your-key-here" > ~/.config/api-keys/enmaas
+chmod 600 ~/.config/api-keys/enmaas
 .fi
 .RE
 .PP
 Or paste via Config:
 .B C
 then
-.BR k .
+.BR k
+(isb prompts for the key file path; example path above).
+.PP
+.B Exporting environment variables
+.PP
+.B isb
+can read the key from the file or from the environment.
+Claude Code also expects Anthropic-compatible variables and the EnMaaS
+gateway URL. For the current shell:
+.RS
+.nf
+export ENMAAS_API_KEY="$(cat ~/.config/api-keys/enmaas)"
+export ANTHROPIC_AUTH_TOKEN="$ENMAAS_API_KEY"
+export ANTHROPIC_API_KEY="$ENMAAS_API_KEY"
+export ANTHROPIC_BASE_URL="https://api.enmaas.devshift.net"
+.fi
+.RE
+.PP
+To persist across logins, append the same lines to
+.I ~/.bashrc
+(or a file sourced from it).
+Do not commit the key or put it in a shared dotfiles repository.
+.TP
+.B ENMAAS_API_KEY
+Preferred by isb.
+.TP
+.B ANTHROPIC_AUTH_TOKEN
+Claude Code auth token (same value as the EnMaaS key).
+.TP
+.B ANTHROPIC_API_KEY
+Alternate Anthropic-compatible key name (same value).
+.TP
+.B ANTHROPIC_BASE_URL
+EnMaaS gateway root:
+.BR https://api.enmaas.devshift.net .
 .SH DEPENDENCIES
 On startup,
 .B isb
