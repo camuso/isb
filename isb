@@ -4137,7 +4137,7 @@ def _prompt_create_config_snippets(missing_options, rhel_repo):
 
     Every new option must get a file before mkmod/rh-configs runs.
     Leaving a symbol unanswered makes ``conf --syncconfig`` prompt on a
-    pipe and hang.  Per-option ``s`` / batch ``n`` therefore write
+    pipe and hang.  Batch ``n`` / per-option ``n`` write
     ``# CONFIG_* is not set`` stubs (editable later).
     """
     if not missing_options:
@@ -4161,8 +4161,7 @@ def _prompt_create_config_snippets(missing_options, rhel_repo):
     print(f"  {MNU}y{OFF}  Create using Kconfig defaults")
     print(f"  {MNU}e{OFF}  Create, choose value for each")
     print(f"  {MNU}n{OFF}  Write all as not set (edit later)")
-    print(f"  Note: not set / skip / n all write  "
-          f"{DIM}# CONFIG_* is not set{OFF}")
+    print(f"  Note: n writes  {DIM}# CONFIG_* is not set{OFF}")
     print(f"  {BLD}Choice:{OFF} ", end="", flush=True)
 
     while True:
@@ -4195,18 +4194,10 @@ def _prompt_create_config_snippets(missing_options, rhel_repo):
                 opts = "n/y/m"
             else:
                 opts = "n/y/m/<value>"
-            print(f"  {symbol} [{suggested}] "
-                  f"({opts}, s=same as n -> # {symbol} is not set): ",
+            print(f"  {symbol} [{suggested}] ({opts}): ",
                   end="", flush=True)
             raw = input().strip().lower()
-            if raw in ("s", "skip"):
-                # Same file content as choosing n.  Must write a file:
-                # bare skip left Kconfig without a redhat/configs answer
-                # and wedged mkmod on syncconfig.
-                value = "n"
-                info(f"  {symbol}: # {symbol} is not set  "
-                     f"(skip is the same as n)")
-            elif raw == "":
+            if raw == "":
                 value = suggested
             elif raw in ("n", "y", "m") or re.match(r"^-?\d+$", raw):
                 value = raw
