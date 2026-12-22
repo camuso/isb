@@ -3036,6 +3036,13 @@ def show_confirmation_menu(params):
                 omit_list=omit_list,
                 rhel_ver=str(params.get("rhel", "")),
                 subsystem=params.get("subsystem", ""),
+                upstream_repo=_session.get("upstream_repo"),
+                scope_paths=list(
+                    _session.get("scope_paths")
+                    or _session.get("only_paths")
+                    or []
+                ),
+                exclude_paths=list(_session.get("exclude") or []),
             )
             continue
 
@@ -7381,11 +7388,14 @@ def _user_skip_notes(suggested=""):
 
 
 def _describe_diff_changes(added_lines, removed_lines):
-    """Produce a short human description of the diff between RHEL and upstream.
+    """Describe resolved-vs-upstream drift (RHEL retained vs upstream dropped).
 
-    Examines the added/removed line content (already stripped of +/- prefix)
-    to identify common patterns like return-value captures, error checks,
-    variable additions, include differences, etc.
+    *added_lines* / *removed_lines* are already stripped of the ``+/-``
+    prefix from a unified diff of upstream -> resolved RHEL.  A ``+``
+    line means the resolved tree has something upstream does not --
+    almost always a pre-existing RHEL form the resolver *kept*, not
+    something it invented.  Wording must say kept/retained/dropped,
+    never "added" (that reads as "patchpal added ...").
 
     Returns a short string, or "" if no clear pattern detected.
     """
@@ -7393,68 +7403,77 @@ def _describe_diff_changes(added_lines, removed_lines):
     if not all_lines:
         return ""
 
-    # Pattern: added/changed return-value capture  (ret = foo(...))
-    ret_added = sum(1 for l in added_lines
-                    if re.search(r'\bret\s*=\s*\w+\s*\(', l)
-                    or re.search(r'\brc\s*=\s*\w+\s*\(', l)
-                    or re.search(r'\berr\s*=\s*\w+\s*\(', l))
-    ret_removed = sum(1 for l in removed_lines
-                      if re.search(r'\bret\s*=\s*\w+\s*\(', l)
-                      or re.search(r'\brc\s*=\s*\w+\s*\(', l)
-                      or re.search(r'\berr\s*=\s*\w+\s*\(', l))
-    if ret_added > ret_removed:
-        return "added return value capture"
+    # Pattern: RHEL keeps ret=/rc=/err= capture that upstream lacks
+    ret_kept = sum(1 for l in added_lines
+                   if re.search(r'\bret\s*=\s*\w+\s*\(', l)
+                   or re.search(r'\brc\s*=\s*\w+\s*\(', l)
+                   or re.search(r'\berr\s*=\s*\w+\s*\(', l))
+    ret_upstream = sum(1 for l in removed_lines
+                       if re.search(r'\bret\s*=\s*\w+\s*\(', l)
+                       or re.search(r'\brc\s*=\s*\w+\s*\(', l)
+                       or re.search(r'\berr\s*=\s*\w+\s*\(', l))
+    if ret_kept > ret_upstream:
+        return "kept RHEL return value capture"
 
-    # Pattern: added error/guard checks
-    guard_added = sum(1 for l in added_lines
-                      if re.search(r'\bif\s*\(\s*!?\s*(ret|rc|err)\b', l)
-                      or re.search(r'\bif\s*\(\s*IS_ERR', l))
-    if guard_added and not removed_lines:
-        return "added error handling"
+    # Pattern: RHEL-only error/guard checks
+    guard_kept = sum(1 for l in added_lines
+                     if re.search(r'\bif\s*\(\s*!?\s*(ret|rc|err)\b', l)
+                     or re.search(r'\bif\s*\(\s*IS_ERR', l))
+    if guard_kept and not removed_lines:
+        return "kept RHEL error handling"
 
-    # Pattern: added/removed #include
-    inc_added = [l for l in added_lines if l.strip().startswith("#include")]
-    inc_removed = [l for l in removed_lines if l.strip().startswith("#include")]
-    if inc_added and not inc_removed:
-        hdrs = [re.search(r'[<"]([^>"]+)[>"]', l) for l in inc_added]
+    # Pattern: RHEL-only #include
+    inc_kept = [l for l in added_lines if l.strip().startswith("#include")]
+    inc_upstream = [l for l in removed_lines
+                    if l.strip().startswith("#include")]
+    if inc_kept and not inc_upstream:
+        hdrs = [re.search(r'[<"]([^>"]+)[>"]', l) for l in inc_kept]
         names = [m.group(1) for m in hdrs if m]
         if names:
-            return f"added #include {', '.join(names[:2])}"
+            return f"kept RHEL #include {', '.join(names[:2])}"
 
-    # Pattern: struct field additions
-    field_added = sum(1 for l in added_lines
-                      if re.match(r'\s*\.\w+\s*=', l))
-    if field_added and not removed_lines:
-        return f"added {field_added} struct field initializer(s)"
+    # Pattern: RHEL-only struct field initializers
+    field_kept = sum(1 for l in added_lines
+                     if re.match(r'\s*\.\w+\s*=', l))
+    if field_kept and not removed_lines:
+        return f"kept {field_kept} RHEL struct field initializer(s)"
 
     return ""
 
 
-def _classify_conflict(cf, rhel_repo, commit_hash=None, upstream_repo=None):
+def _classify_conflict(cf, rhel_repo, commit_hash=None, upstream_repo=None,
+                       rhel_treeish=None):
     """Analyze a resolved conflict file and return a short classification.
 
-    Compares the resolved file against the upstream version to determine
-    the nature of the conflict:
+    Compares the resolved RHEL file against the upstream version:
       - context drift:  surrounding code differs between RHEL and upstream
       - missing prerequisite:  upstream patch assumes code not in RHEL
       - API difference:  function signatures or structs changed
       - overlapping change:  both sides modified the same lines
+
+    *rhel_treeish* selects the RHEL blob (default ``:0:`` = index during
+    cherry-pick).  Regen must pass the RHEL commit hash so notes are
+    classified against that commit's tree, not whatever is currently
+    checked out.
     """
     if not commit_hash or not upstream_repo:
         return "in-scope conflict"
 
     # Get the upstream version of this file from the commit
-    us_r = git(f"show {commit_hash}:{cf}",
+    qcf = shlex.quote(cf)
+    us_r = git(f"show {commit_hash}:{qcf}",
                cwd=upstream_repo, check=False)
     if us_r.returncode != 0:
         # File doesn't exist in upstream at this commit — new file or rename
-        our_r = git(f"show HEAD:{cf}", cwd=rhel_repo, check=False)
+        our_r = git(f"show HEAD:{qcf}", cwd=rhel_repo, check=False)
         if our_r.returncode != 0:
             return "new file conflict"
         return "file only in RHEL (possible rename or deletion upstream)"
 
-    # Get our resolved version
-    our_r = git(f"show :0:{cf}", cwd=rhel_repo, check=False)
+    # Get our resolved version (index during cherry-pick; commit during regen)
+    treeish = rhel_treeish or ":0:"
+    our_r = git(f"show {treeish}:{qcf}",
+                cwd=rhel_repo, check=False)
     if our_r.returncode != 0:
         our_path = os.path.join(rhel_repo, cf)
         if os.path.isfile(our_path):
@@ -7557,17 +7576,16 @@ def _classify_conflict(cf, rhel_repo, commit_hash=None, upstream_repo=None):
     elif only_removed:
         parts.append(f"{len(removed)} upstream line(s) dropped")
     elif only_added:
-        parts.append(f"{len(added)} RHEL line(s) added")
+        parts.append(f"{len(added)} RHEL-only line(s) retained")
     else:
-        # Describe the change shape: what was added and removed
-        # Scan for recognizable patterns in the diff
+        # Describe resolved-vs-upstream drift (kept RHEL / dropped upstream)
         _desc = _describe_diff_changes(added_stripped, removed_stripped)
         if _desc:
             parts.append(_desc)
         else:
             parts.append(
-                f"{len(added)} line(s) added, "
-                f"{len(removed)} removed")
+                f"kept {len(added)} RHEL line(s), "
+                f"dropped {len(removed)} upstream")
 
     if func_names and not rename_pairs:
         shown = func_names[:3]
@@ -8297,48 +8315,128 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
     in_scope_deferred = []
     in_scope_prefixes = tuple(p.rstrip("/") for p in scope_paths)
 
+    # Classify first (cheap), then batch git ops.  Treewide commits can
+    # leave 1000+ unmerged paths; per-file checkout/add with no spinner
+    # looked wedged after "Resolving conflicts ...".
+    oos_keep = []       # checkout --ours + add
+    oos_remove = []     # rm -f (new upstream file, out of scope)
+    dm_keep = []        # modify/delete: keep ours
+    dm_remove = []      # delete/modify: absent in RHEL base
+    n_unmerged = len(unmerged_paths)
+
+    head_files = None
+    if any(
+        (not in_scope_prefixes or not cf.startswith(in_scope_prefixes))
+        and cf != "MAINTAINERS"
+        for cf in unmerged_paths
+    ):
+        lr = git("ls-tree -r --name-only HEAD", cwd=rhel_repo, check=False)
+        head_files = set(lr.stdout.splitlines()) if lr.returncode == 0 else set()
+
     for cf in unmerged_paths:
         if cf == "MAINTAINERS":
-            git(f"checkout --ours -- {cf}", cwd=rhel_repo, check=False)
-            git(f"add {cf}", cwd=rhel_repo, check=False)
+            oos_keep.append(cf)
             oos_excluded.append(cf)
-
         elif not in_scope_prefixes or not cf.startswith(in_scope_prefixes):
-            exists_in_head = git(
-                f"cat-file -e HEAD:{cf}", cwd=rhel_repo, check=False
-            ).returncode == 0
-            if exists_in_head:
-                git(f"checkout --ours -- {cf}", cwd=rhel_repo, check=False)
-                git(f"add {cf}", cwd=rhel_repo, check=False)
+            if head_files is not None and cf in head_files:
+                oos_keep.append(cf)
+            elif head_files is None:
+                exists = git(
+                    f"cat-file -e HEAD:{shlex.quote(cf)}",
+                    cwd=rhel_repo, check=False,
+                ).returncode == 0
+                if exists:
+                    oos_keep.append(cf)
+                else:
+                    oos_remove.append(cf)
             else:
-                git(f"rm -f {cf}", cwd=rhel_repo, check=False)
+                oos_remove.append(cf)
             oos_excluded.append(cf)
-
         elif cf in delete_modify:
             if 2 not in stage_map[cf]:
-                git(f"rm -f -- {cf}", cwd=rhel_repo, check=False)
+                dm_remove.append(cf)
                 notes.append(
                     f"{cf}: absent in RHEL-{rhel_ver} base; "
                     f"removed (delete/modify conflict)")
             else:
-                git(f"checkout --ours -- {cf}", cwd=rhel_repo, check=False)
-                git(f"add -- {cf}", cwd=rhel_repo, check=False)
+                dm_keep.append(cf)
                 notes.append(
                     f"{cf}: upstream deleted, kept RHEL version "
                     f"(modify/delete conflict)")
-
         elif conflict_policy in ("patchpal", "edit", "ai"):
             in_scope_deferred.append(cf)
-
         elif conflict_policy == "abort":
             die(f"Conflict in {cf} and --conflict-policy=abort. "
                 f"Aborting cherry-pick.")
 
-    # Always say what happened -- treewide commits often conflict only
-    # outside scope; patchpal/edit/ai then correctly do nothing.
-    n_unmerged = len(unmerged_paths)
     n_oos = len(oos_excluded)
     n_inscope = len(in_scope_deferred)
+    n_auto = len(oos_keep) + len(oos_remove) + len(dm_keep) + len(dm_remove)
+    if n_auto:
+        with Spinner("Auto-resolving out-of-scope conflicts") as sp:
+            done = 0
+
+            def _tick(n_batch=0):
+                nonlocal done
+                done += n_batch
+                sp.progress(
+                    f"{min(done, n_auto)}/{n_auto} files · "
+                    f"{n_inscope} in-scope waiting"
+                )
+
+            _tick(0)
+            # Batch keep-ours (OOS + modify/delete keep)
+            keep_paths = oos_keep + dm_keep
+            if keep_paths:
+                # Chunk with progress between batches
+                batch = []
+                size = 0
+                batch_bytes = 80000
+                for p in keep_paths:
+                    q = shlex.quote(p)
+                    extra = len(q) + (1 if batch else 0)
+                    if batch and size + extra > batch_bytes:
+                        git(f"checkout --ours -- {' '.join(batch)}",
+                            cwd=rhel_repo, check=False)
+                        git(f"add -- {' '.join(batch)}",
+                            cwd=rhel_repo, check=False)
+                        _tick(len(batch))
+                        batch = []
+                        size = 0
+                        extra = len(q)
+                    batch.append(q)
+                    size += extra
+                if batch:
+                    git(f"checkout --ours -- {' '.join(batch)}",
+                        cwd=rhel_repo, check=False)
+                    git(f"add -- {' '.join(batch)}",
+                        cwd=rhel_repo, check=False)
+                    _tick(len(batch))
+            # Batch removals
+            remove_paths = oos_remove + dm_remove
+            if remove_paths:
+                batch = []
+                size = 0
+                batch_bytes = 80000
+                for p in remove_paths:
+                    q = shlex.quote(p)
+                    extra = len(q) + (1 if batch else 0)
+                    if batch and size + extra > batch_bytes:
+                        git(f"rm -f -- {' '.join(batch)}",
+                            cwd=rhel_repo, check=False)
+                        _tick(len(batch))
+                        batch = []
+                        size = 0
+                        extra = len(q)
+                    batch.append(q)
+                    size += extra
+                if batch:
+                    git(f"rm -f -- {' '.join(batch)}",
+                        cwd=rhel_repo, check=False)
+                    _tick(len(batch))
+
+    # Always say what happened -- treewide commits often conflict only
+    # outside scope; patchpal/edit/ai then correctly do nothing.
     info(f"  Conflicts: {n_unmerged} unmerged "
          f"({n_inscope} in-scope, {n_oos} out-of-scope)")
     if n_oos and not n_inscope:
@@ -8429,10 +8527,11 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
                 with Spinner(label):
                     _run()
 
-        # Patchpal: open the GUI first.  Pre-resolve hunk analysis used
-        # to run for ~30s *before* the banner, so the prompt looked like
-        # it appeared after the user had already finished.  Post-GUI
-        # snapshot analysis is quiet bookkeeping for Conflicts:/report.
+        # Patchpal: open the GUI first (no pre-GUI hunk scan).  After
+        # patchpal, do *not* silently re-run hunk-first prereq analysis
+        # (that was a ~30s dead stretch with no spinner while the later
+        # "Recording resolution" step still showed 0s).  Conflicts: notes
+        # and the report come from _analyze_conflict under a real spinner.
         if conflict_policy == "patchpal":
             deferred_notes, deferred_files = _resolve_inscope_patchpal(
                 in_scope_deferred, rhel_repo,
@@ -8443,14 +8542,7 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
                     and deferred_notes[0] == "skipped by user"):
                 notes.extend(deferred_notes)
                 return notes, len(oos_excluded), []
-            snaps = _load_marker_snapshots(output_dir, commit_hash) \
-                if output_dir and commit_hash else {}
-            if deferred_files:
-                status("  Recording patchpal resolution details ...")
-                _analyze_hunks_from_paths(
-                    lambda cf: snaps.get(cf) or os.path.join(rhel_repo, cf),
-                    spinner_msg=False,
-                )
+            resolve_conflicts._hunk_prereqs = {}
             notes.extend(deferred_notes)
             inscope_conflicted = deferred_files
             return notes, len(oos_excluded), inscope_conflicted
@@ -11632,14 +11724,74 @@ def _snippets_from_commit(rhel_repo, commit_hash):
     return snippets
 
 
+def _refresh_conflicts_stanza(msg, rhel_repo, rhel_commit, upstream_repo):
+    """Re-classify Conflicts: path lines against *rhel_commit*'s tree.
+
+    Regenerates descriptions via ``_classify_conflict`` so wording fixes
+    (e.g. kept RHEL vs added) apply on ``isb regen`` / menu ``p``.
+    Non-path bullets (dropped arch hunks, Resolved-by, ...) are kept.
+    """
+    if not msg or not upstream_repo or not os.path.isdir(upstream_repo):
+        return msg
+    if not re.search(r'^Conflicts:\s*$', msg, re.MULTILINE):
+        return msg
+    um = re.search(r'^commit ([0-9a-f]{7,40})\s*$', msg, re.MULTILINE)
+    if not um:
+        return msg
+    up_hash = um.group(1)
+
+    # Longest-first so "Claude AI Rule " wins over "ai " / "edit ".
+    _ENGINE_PREFIXES = (
+        "Claude AI Rule ",
+        "patchpal ",
+        "editor ",
+        "edit ",
+        "ai ",
+    )
+    out = []
+    in_conflicts = False
+    path_line = re.compile(r'^(  - )(.+?): (.*)$')
+    for ln in msg.split("\n"):
+        if re.match(r'^Conflicts:\s*$', ln):
+            in_conflicts = True
+            out.append(ln)
+            continue
+        if in_conflicts:
+            if ln.startswith("  Resolved-by:"):
+                out.append(ln)
+                continue
+            if ln.startswith("  - "):
+                m = path_line.match(ln)
+                # Path-like notes contain a slash (drivers/..., include/...)
+                if m and "/" in m.group(2):
+                    prefix, path, rest = m.groups()
+                    engine = ""
+                    for eng in _ENGINE_PREFIXES:
+                        if rest.startswith(eng):
+                            engine = eng
+                            break
+                    detail = _classify_conflict(
+                        path, rhel_repo, up_hash, upstream_repo,
+                        rhel_treeish=rhel_commit,
+                    )
+                    out.append(f"{prefix}{path}: {engine}{detail}")
+                    continue
+                out.append(ln)
+                continue
+            # End of Conflicts block (blank line or next section)
+            in_conflicts = False
+        out.append(ln)
+    return "\n".join(out)
+
+
 def _rewrite_message(msg, jira, upstream_version, signed_off_by, assisted_by,
-                     cve="", *, config_snippet=False):
+                     cve="", *, config_snippet=False, rhel_repo=None,
+                     rhel_commit=None, upstream_repo=None):
     """Replace metadata fields in an RHEL kernel compliant commit message.
 
-    Preserves conflict notes, upstream commit citation, and body structure.
-    Only rewrites the well-known trailer/header lines, then forces
-    printable ASCII so regen clears leftover Unicode (e.g. ``→`` in
-    Conflicts notes from older AI/build-fix runs).
+    Updates JIRA / CVE / Upstream status / SOB / Assisted-by, refreshes
+    Conflicts: path classifications when *rhel_repo* / *upstream_repo*
+    are provided, then forces printable ASCII.
 
     Config-snippet commits always get ``Upstream status: RHEL-only``.
     """
@@ -11692,6 +11844,13 @@ def _rewrite_message(msg, jira, upstream_version, signed_off_by, assisted_by,
             msg = re.sub(r'^(Signed-off-by:)',
                          f'Assisted-by: {assisted_by}\n\\1',
                          msg, count=1, flags=re.MULTILINE)
+    # Refresh Conflicts: path descriptions from the RHEL commit tree
+    # (regen / menu p).  Cherry-pick-time wording can go stale.
+    if (not config_snippet and rhel_repo and rhel_commit
+            and upstream_repo):
+        msg = _refresh_conflicts_stanza(
+            msg, rhel_repo, rhel_commit, upstream_repo)
+
     # Always scrub Unicode from the final message (Conflicts notes,
     # AI omit text, and any copied trailers).  Kernel commit logs are
     # ASCII-only for this workflow.
@@ -11777,7 +11936,8 @@ def _join_mail_patch(headers, subject, msg_body, diff):
 
 
 def _rewrite_patch_file(path, rhel_repo, commit_hash, jira, upstream_version,
-                        signed_off_by, assisted_by, cve=""):
+                        signed_off_by, assisted_by, cve="",
+                        upstream_repo=None):
     """Rewrite the commit message inside a format-patch file in place."""
     with open(path) as fh:
         text = fh.read()
@@ -11796,9 +11956,14 @@ def _rewrite_patch_file(path, rhel_repo, commit_hash, jira, upstream_version,
         # msg_body in patch is the commit message without subject
         # Reconstruct a full message for _rewrite_message
         full_old = subject + "\n\n" + msg_body.lstrip("\n")
+        if upstream_repo is None:
+            upstream_repo = (_session or {}).get("upstream_repo")
         full_new = _rewrite_message(
             full_old.rstrip(), jira, upstream_version,
-            signed_off_by, assisted_by, cve=cve, config_snippet=False)
+            signed_off_by, assisted_by, cve=cve, config_snippet=False,
+            rhel_repo=rhel_repo, rhel_commit=commit_hash,
+            upstream_repo=upstream_repo,
+        )
         parts = full_new.split("\n", 1)
         new_subject = parts[0]
         new_body = (parts[1].lstrip("\n") if len(parts) > 1 else "")
@@ -11856,6 +12021,19 @@ def regen_patches(rhel_repo, output_dir, base_commit,
             f".backport/session.json _base_commit (parent of the "
             f"first backport) or re-run from a clean tip.")
 
+    # Resolve upstream/scope before rewrite so Conflicts: notes can be
+    # reclassified against each RHEL commit tree (same for CLI + menu p).
+    if not upstream_repo:
+        upstream_repo = (_session or {}).get("upstream_repo")
+    if scope_paths is None:
+        scope_paths = list(
+            (_session or {}).get("scope_paths")
+            or (_session or {}).get("only_paths")
+            or []
+        )
+    if exclude_paths is None:
+        exclude_paths = list((_session or {}).get("exclude") or [])
+
     info(f"  Series base: {base_commit[:12]}")
     info(f"  Rewriting {len(commits)} commit(s) via "
          f"format-patch -> reset -> am ...")
@@ -11888,7 +12066,8 @@ def regen_patches(rhel_repo, output_dir, base_commit,
             for i, (patch, c) in enumerate(zip(patch_files, commits)):
                 subj = _rewrite_patch_file(
                     patch, rhel_repo, c, jira, upstream_version,
-                    signed_off_by, assisted_by, cve=cve)
+                    signed_off_by, assisted_by, cve=cve,
+                    upstream_repo=upstream_repo)
                 kind = ("config" if _is_config_snippet_subject(subj)
                         else "backport")
                 sp.progress(
@@ -11948,17 +12127,6 @@ def regen_patches(rhel_repo, output_dir, base_commit,
         rhel_ver = (_session or {}).get("rhel", "")
     if not subsystem:
         subsystem = (_session or {}).get("subsystem", "")
-    if not upstream_repo:
-        upstream_repo = (_session or {}).get("upstream_repo")
-    if scope_paths is None:
-        # Session stores scope as only_paths (see _params_to_session)
-        scope_paths = list(
-            (_session or {}).get("scope_paths")
-            or (_session or {}).get("only_paths")
-            or []
-        )
-    if exclude_paths is None:
-        exclude_paths = list((_session or {}).get("exclude") or [])
 
     # Re-seek Fixes: into omit so MR / Omitted-fixes stay complete
     # (e.g. after isb file, which used to skip seek entirely).
@@ -12329,7 +12497,8 @@ def main():
         return
 
     if args.command == "regen" or getattr(args, "regen_flag", False):
-        base_commit = _session.get("_base_commit")
+        # Same path as menu ``p``: resolve series base from KEEP,
+        # pass upstream/scope so Conflicts: notes refresh.
         output_dir = _session.get("output_dir")
         if not output_dir:
             sub = _session.get("subsystem", "unknown")
@@ -12339,13 +12508,24 @@ def main():
                 str(rhel_ver),
                 os.path.basename(sub.rstrip("/")),
             )
-        if not base_commit and output_dir:
-            st = load_state(output_dir)
-            if st:
-                base_commit = st.get("base_commit")
+        st = load_state(output_dir) if output_dir else None
+        saved_base = (_session.get("_base_commit")
+                      or ((st or {}).get("base_commit") if st else "")
+                      or "")
+        cached = _session.get("_cached") or {}
+        keep_list = [tuple(x) for x in cached.get("keep", [])]
+        head_now = _head_hash(rhel_repo)
+        base_commit = _resolve_series_base(
+            rhel_repo, saved_base, head_now, keep_list)
         if not base_commit:
             die("No backport in progress (no base commit). "
                 "Run isb first.")
+        if base_commit != saved_base:
+            _session["_base_commit"] = base_commit
+            if output_dir:
+                _save_progress(output_dir, (st or {}).get("next_idx", 0),
+                               base_commit, rhel_repo)
+            _save()
         apply_session_to_args(args, _session)
         if not args.signed_off_by:
             try:
@@ -12358,7 +12538,6 @@ def main():
         if not args.signed_off_by:
             die("Signed-off-by is required. Set it with -s or in the "
                 "session menu.")
-        cached = _session.get("_cached") or {}
         omit_list = [tuple(x) for x in cached.get("omit", [])]
         regen_patches(
             rhel_repo, output_dir, base_commit,
@@ -12371,6 +12550,13 @@ def main():
             omit_list=omit_list,
             rhel_ver=str(args.rhel or _session.get("rhel", "")),
             subsystem=args.subsystem or _session.get("subsystem", ""),
+            upstream_repo=_session.get("upstream_repo"),
+            scope_paths=list(
+                _session.get("scope_paths")
+                or _session.get("only_paths")
+                or []
+            ),
+            exclude_paths=list(_session.get("exclude") or []),
         )
         return
 
