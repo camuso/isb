@@ -107,17 +107,19 @@ RHEL-compliant commit messages suitable for merge requests.
   **Resolution view** (`ask` / `patchpal` / `before_after` /
   `hunks`). When View resolutions is on, every in-scope conflict
   resolution auto-opens a review in that style (or asks each time
-  when set to `ask`):
+  when set to `ask`), then Conflict Review (Accept / Redo / Skip):
   - **patchpal** — left=RHEL resolved, right=upstream (real sources,
     like patchpal)
   - **before_after** — left=pre-resolve (markers/HEAD), right=resolved
   - **hunks** — unified diffs of the actual changes (plain
     side-by-side; never a vimdiff of two `.diff` files)
-  Conflict Review keys: Accept / Edit / Redo / Skip;
-  `v` (ask/preferred), `p` (patchpal), `b` (before/after),
-  `d` (hunk diffs), `h`/`u` (single unified diffs), `m`, `r`.
-  Conflicted files are snapshotted for Redo. Backport progress is
-  `isb progress`.
+  When View resolutions is **off**, isb summarily accepts the
+  resolve and continues (same idea as a successful patchpal save),
+  unless **SKIP RECOMMENDED** or residual conflict markers remain;
+  reports/diffs are still written for later inspection. Conflict
+  Review keys (when shown): Accept / Edit / Redo / Skip;
+  `v` / `p` / `b` / `d` / `h` / `u` / `m` / `r`. Conflicted files
+  are snapshotted for Redo. Backport progress is `isb progress`.
 - **Resumable** : interrupted runs save progress and resume with
   `isb continue` (or plain `isb`). On resume — and after `isb reset` /
   interactive reset — you are offered a chance to review/edit

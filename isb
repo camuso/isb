@@ -1141,13 +1141,15 @@ _HELP_TOPICS = {
             hunks).  When View resolutions is on, in-scope conflict
             resolutions auto-open in that style (or ask each time) --
             except after interactive patchpal, where auto-open is
-            skipped.  patchpal = resolved|upstream (real files);
-            before_after = pre-resolve|resolved; hunks = unified
-            diffs of real changes (not a vimdiff of two .diff files).
-            After a successful patchpal resolve, Conflict Review is
-            also skipped unless SKIP is recommended.  Marker snapshots
-            support Redo; review offers Accept, Edit, Redo, Skip, and
-            v/p/b/d/h/m/u/r views.
+            skipped -- then Conflict Review (Accept/Redo/Skip).
+            When View resolutions is off, isb summarily accepts the
+            resolve and continues (same as a successful patchpal
+            save), unless SKIP is recommended or residual conflict
+            markers remain.  patchpal = resolved|upstream (real
+            files); before_after = pre-resolve|resolved; hunks =
+            unified diffs of real changes (not a vimdiff of two
+            .diff files).  Marker snapshots support Redo; review
+            offers Accept, Edit, Redo, Skip, and v/p/b/d/h/m/u/r.
 
             View current values without editing:  isb status
         """),
@@ -10371,9 +10373,9 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                 rhel_repo=rhel_repo,
             )
 
-            # Auto-open resolution review when View resolutions is on.
-            # Skip after patchpal -- the GUI already was the review, and
-            # Conflict Review is also skipped unless SKIP is recommended.
+            # Auto-open resolution view when View resolutions is on
+            # (Conflict Review follows unless auto-accept applies).
+            # Skip after patchpal -- the GUI already was the review.
             if (get_config("view_resolutions") and report_path
                     and not patchpal_resolver):
                 status("  Opening resolution review ...")
@@ -10450,18 +10452,36 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
         # -- Post-conflict review (patch already opened if enabled) --
         if inscope_conflicted and report_path:
             # Patchpal already got an interactive accept/save in its GUI.
-            # Do not make the user Accept again unless SKIP is recommended
-            # (then the review menu is the safety net).
+            # View resolutions off means the user opted out of inspecting
+            # the resolve, so Accept without a view is ceremony -- treat
+            # that as summarily accepting the agent's (or editor) result.
+            # Always stop for SKIP RECOMMENDED or residual markers.
             rec_kind, _rec_msg = _skip_recommendation(
                 analyses, ai_explanation, rhel_repo=rhel_repo)
+            residual = any(
+                "residual markers" in (n or "").lower()
+                for n in (conflict_notes or [])
+            )
             patchpal_done = (
                 (resolver_engine == "patchpal"
                  or conflict_policy == "patchpal"
                  or (review_assisted or "") == "patchpal")
                 and rec_kind != "skip"
+                and not residual
             )
-            if patchpal_done:
-                status("  Continuing with patchpal resolution "
+            auto_accept = (
+                patchpal_done
+                or (
+                    not get_config("view_resolutions")
+                    and rec_kind != "skip"
+                    and not residual
+                )
+            )
+            if auto_accept:
+                who = ("patchpal" if patchpal_done
+                       else (resolver_engine or conflict_policy
+                             or "resolved"))
+                status(f"  Continuing with {who} resolution "
                        f"(report: {report_path})")
                 decision = "accept"
             else:

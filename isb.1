@@ -314,7 +314,8 @@ and
 .BR hunks .
 When View resolutions is on, every in\-scope conflict resolution
 auto\-opens a review in that style (or asks each time when set to
-.BR ask ):
+.BR ask ),
+then the Conflict Review Accept/Redo/Skip menu:
 .RS
 .IP \(bu 2
 .B patchpal
@@ -330,6 +331,13 @@ diff\-highlighting two
 .B .diff
 documents against each other
 .RE
+When View resolutions is off,
+.B isb
+summarily accepts the resolve and continues (same idea as a
+successful patchpal save), unless
+.B SKIP RECOMMENDED
+or residual conflict markers remain; report and diff files are still
+written for later inspection.
 For text fields
 .B Assisted\-by
 .RB ( a )
