@@ -1114,11 +1114,15 @@ _HELP_TOPICS = {
             kernel tree.
 
             Menu key v toggles View resolutions (on/off).  When on,
-            every in-scope conflict resolution auto-opens the net
-            pick view: HEAD→resolved | markers→resolved (or markers
-            alone if HEAD unchanged).  Full-file upstream vs resolved
-            is review key u.  Marker snapshots support Redo; review
-            offers Accept, Edit, Redo, Skip, and v/h/m/u/f/r views.
+            in-scope conflict resolutions auto-open the net pick
+            view: HEAD→resolved | markers→resolved (or markers alone
+            if HEAD unchanged) -- except after interactive patchpal,
+            where auto-open is skipped.  After a successful patchpal
+            resolve, Conflict Review is also skipped unless SKIP is
+            recommended (patchpal already accepted the files).
+            Full-file upstream vs resolved is review key u.  Marker
+            snapshots support Redo; review offers Accept, Edit, Redo,
+            Skip, and v/h/m/u/f/r views.
 
             View current values without editing:  isb status
         """),
@@ -6689,7 +6693,7 @@ def _heuristic_skip_recommendation(analyses):
     if not blocked and n < 3:
         return None, None
     msg = (
-        f"RECOMMENDATION: SKIP — {n} missing prerequisite(s); "
+        f"RECOMMENDATION: SKIP -- {n} missing prerequisite(s); "
         "upstream functional change is likely already present on RHEL "
         "under other names/APIs, or cannot be merged without those "
         "prerequisites. Prefer omit (Omitted-fixes) over accepting "
@@ -6698,32 +6702,14 @@ def _heuristic_skip_recommendation(analyses):
     return "skip", msg
 
 
-def _ai_text_suggests_skip(ai_explanation):
-    """True when most AI per-file lines are kept-RHEL / dropped hunks."""
-    if not ai_explanation:
-        return False
-    lines = []
-    for ln in ai_explanation.splitlines():
-        s = ln.strip()
-        if not s or s.upper().startswith("RECOMMENDATION:"):
-            continue
-        if ":" not in s:
-            continue
-        # path: explanation
-        lines.append(s)
-    if len(lines) < 2:
-        return False
-    keep_drop = sum(
-        1 for l in lines
-        if re.search(r"\b(kept|dropped|already present|reject)\b", l, re.I)
-    )
-    return keep_drop >= max(2, (len(lines) + 1) // 2)
-
-
 def _parse_ai_recommendation(ai_explanation):
-    """Parse RECOMMENDATION: SKIP|ACCEPT from AI analysis text."""
+    """Parse RECOMMENDATION: SKIP|ACCEPT from AI analysis text.
+
+    When both appear, prefer the last explicit recommendation.
+    """
     if not ai_explanation:
         return None, None
+    last = (None, None)
     for ln in ai_explanation.splitlines():
         s = ln.strip()
         if not s.upper().startswith("RECOMMENDATION:"):
@@ -6731,41 +6717,78 @@ def _parse_ai_recommendation(ai_explanation):
         rest = s.split(":", 1)[1].strip()
         up = rest.upper()
         if up.startswith("SKIP") or up.startswith("OMIT"):
-            return "skip", s
-        if up.startswith("ACCEPT") or up.startswith("KEEP"):
-            return "accept", s
-    return None, None
+            last = ("skip", s)
+        elif up.startswith("ACCEPT") or up.startswith("KEEP"):
+            last = ("accept", s)
+    return last
 
 
-def _skip_recommendation(analyses, ai_explanation=""):
+def _net_pick_changed_rhel(rhel_repo, analyses):
+    """True when HEAD->resolved has a real unified-diff body (something landed).
+
+    Used to avoid scaring users into SKIP/omit when the pick clearly
+    changed RHEL (e.g. one-line context fix via patchpal) even though
+    resolved-vs-upstream still shows RHEL API drift.
+    """
+    if not rhel_repo or not analyses:
+        return False
+    paths = [a.get("file") for a in analyses if a.get("file")]
+    if not paths:
+        return False
+    quoted = " ".join(shlex.quote(p) for p in paths)
+    for cmd in (f"diff HEAD -- {quoted}",
+                f"diff --cached HEAD -- {quoted}"):
+        r = git(cmd, cwd=rhel_repo, check=False)
+        for ln in (r.stdout or "").splitlines():
+            if ln.startswith("@@"):
+                return True
+    return False
+
+
+def _skip_recommendation(analyses, ai_explanation="", rhel_repo=None):
     """Recommend SKIP/ACCEPT for the conflict review menu.
 
-    Heuristic SKIP (many missing prereqs / kept-RHEL majority) always
-    wins over an AI ACCEPT — that was why a9b5-style commits were not
-    flagged.  AI SKIP reinforces with the AI's wording when present.
-    """
-    h_kind, h_msg = _heuristic_skip_recommendation(analyses)
-    ai_kind, ai_msg = _parse_ai_recommendation(ai_explanation)
-    text_skip = _ai_text_suggests_skip(ai_explanation)
+    Precedence (false SKIP is worse than a missed SKIP hint):
+      1. Strong heuristic (likely_blocked / many missing prereqs):
+         - If HEAD->resolved is empty: SKIP, even over AI ACCEPT
+           (a9b5-style: nothing useful landed).
+         - If HEAD->resolved changed RHEL *and* AI said ACCEPT: ACCEPT
+           (do not push users to omit a landed fix that kept RHEL APIs).
+         - Otherwise SKIP.
+      2. Explicit AI SKIP or ACCEPT.
+      3. No recommendation.
 
-    if h_kind == "skip" or text_skip or ai_kind == "skip":
+    The old weak heuristic that treated AI lines containing "kept" /
+    "dropped" as SKIP is gone -- it false-positive'd on normal
+    adaptations ("kept RHEL .probe_new; upstream fix applied correctly")
+    and shoved SKIP RECOMMENDED at users after a good patchpal resolve.
+    """
+    ai_kind, ai_msg = _parse_ai_recommendation(ai_explanation)
+    h_kind, h_msg = _heuristic_skip_recommendation(analyses)
+    net_landed = _net_pick_changed_rhel(rhel_repo, analyses)
+
+    if h_kind == "skip":
+        if net_landed and ai_kind == "accept":
+            return "accept", ai_msg
         if ai_kind == "skip" and ai_msg:
             return "skip", ai_msg
-        if h_kind == "skip":
-            return "skip", h_msg
-        return "skip", (
-            "RECOMMENDATION: SKIP — most conflict hunks kept RHEL or "
-            "dropped; functional upstream change appears already present "
-            "or unmergeable. Prefer omit (Omitted-fixes)."
-        )
+        return "skip", h_msg
+    if ai_kind == "skip":
+        return "skip", ai_msg
     if ai_kind == "accept":
         return "accept", ai_msg
     return None, None
 
 
-def _ensure_skip_recommendation_text(analyses, ai_explanation):
-    """Append a RECOMMENDATION: SKIP line when heuristic says so but AI did not."""
-    kind, msg = _skip_recommendation(analyses, ai_explanation)
+def _ensure_skip_recommendation_text(analyses, ai_explanation,
+                                     rhel_repo=None):
+    """Append RECOMMENDATION: SKIP only when _skip_recommendation says so.
+
+    Never invents SKIP from "kept RHEL ..." wording.  Never rewrites a
+    landed AI ACCEPT into SKIP.
+    """
+    kind, msg = _skip_recommendation(
+        analyses, ai_explanation, rhel_repo=rhel_repo)
     if kind != "skip" or not msg:
         return ai_explanation or ""
     if _parse_ai_recommendation(ai_explanation)[0] == "skip":
@@ -7054,7 +7077,8 @@ def _write_resolution_report(output_dir, commit_hash, subject, analyses,
                 fh.write("\n")
             fh.write("\n")
 
-        kind, rec_msg = _skip_recommendation(analyses, ai_explanation)
+        kind, rec_msg = _skip_recommendation(
+            analyses, ai_explanation, rhel_repo=rhel_repo)
         if kind == "skip":
             fh.write(f"{'=' * 70}\n")
             fh.write(f"SKIP RECOMMENDED\n")
@@ -7111,11 +7135,12 @@ def _show_review_menu(commit_hash, subject, analyses, report_path,
       "menu"    -- user aborted, return to interactive menu
       "exit"    -- user aborted, exit isb
     """
-    rec_kind, rec_msg = _skip_recommendation(analyses, ai_explanation)
     if not output_dir:
         _r, _u, output_dir = _resolve_backport_context()
     if not rhel_repo:
         rhel_repo, _u, _o = _resolve_backport_context()
+    rec_kind, rec_msg = _skip_recommendation(
+        analyses, ai_explanation, rhel_repo=rhel_repo)
 
     while True:
         print(f"\n{CAU}{'=' * 70}{OFF}")
@@ -7625,12 +7650,14 @@ def _resolve_inscope_patchpal(in_scope_conflicts, rhel_repo,
     that had conflicts.
     """
     notes = []
-    for cf in in_scope_conflicts:
+    n_files = len(in_scope_conflicts)
+    for i, cf in enumerate(in_scope_conflicts, 1):
         print(f"\n{STA}{'=' * 74}{OFF}")
-        print(f"  {BLD}patchpal: resolve conflict in {cf}{OFF}")
-        print(f"  Switch to the patchpal window to resolve this conflict.")
-        print(f"  When done, save and close patchpal to continue.")
+        print(f"  {BLD}Opening patchpal ({i}/{n_files}): {cf}{OFF}")
+        print(f"  Resolve the conflict in the patchpal window, then")
+        print(f"  save and close it.  isb continues when patchpal exits.")
         print(f"{STA}{'=' * 74}{OFF}\n")
+        sys.stdout.flush()
 
         def _delayed_raise():
             time.sleep(1.5)
@@ -7647,6 +7674,8 @@ def _resolve_inscope_patchpal(in_scope_conflicts, rhel_repo,
             shell=True, cwd=rhel_repo,
             stderr=subprocess.DEVNULL,
         )
+        if r.returncode == 0:
+            status(f"  patchpal finished: {cf}")
         if r.returncode != 0:
             warn(f"  patchpal exited without saving for {cf}.")
             print(f"  {MNU}r{OFF}  Retry patchpal   "
@@ -8309,7 +8338,6 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
                 info(f"  Snapshotted {n_snap} conflicted file(s) "
                      f"with markers for review/redo")
 
-        # Capture hunks + prereqs while markers are still present.
         hunk_prereqs_by_file = {}
         gate_analyses = []
         if commit_hash and upstream_repo:
@@ -8318,20 +8346,8 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
                          cwd=upstream_repo, check=False)
                 subject = (sr.stdout.strip() if sr.returncode == 0
                            else commit_hash[:12])
-            with Spinner("Analyzing conflict hunks for prerequisites ..."):
-                for cf in in_scope_deferred:
-                    fullpath = os.path.join(rhel_repo, cf)
-                    hunks = (_parse_conflict_hunks(fullpath)
-                             if os.path.isfile(fullpath) else [])
-                    hp = _hunk_first_prereqs(
-                        cf, hunks, commit_hash, upstream_repo, rhel_repo)
-                    hp["file"] = cf
-                    hunk_prereqs_by_file[cf] = hp
-                    gate_analyses.append(hp)
-            resolve_conflicts._hunk_prereqs = hunk_prereqs_by_file
 
-            # Before AI/edit: skip when no functional upstream change can
-            # land on RHEL (no matching preimage / already present).
+            # Fast pre-resolve omit: no functional upstream change can land.
             with Spinner(
                     "Checking functional applicability on RHEL ..."):
                 assess = _assess_functional_applicability(
@@ -8346,7 +8362,7 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
                      f"functional change on RHEL "
                      f"(upstream {uf} functional line(s); "
                      f"preimage {ph}/{pt}).")
-                warn("  Omitting before resolve — already present "
+                warn("  Omitting before resolve -- already present "
                      "or unmergeable.")
                 for d in (assess.get("details") or [])[:8]:
                     warn(f"    {d}")
@@ -8365,6 +8381,63 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
                     skip_notes.append(d)
                 return skip_notes, len(oos_excluded), []
 
+        def _analyze_hunks_from_paths(path_for_cf, spinner_msg=None):
+            """Fill hunk_prereqs_by_file / gate_analyses from marker files."""
+            nonlocal hunk_prereqs_by_file, gate_analyses
+            if not (commit_hash and upstream_repo):
+                return
+            label = (spinner_msg
+                     or "Analyzing conflict hunks for prerequisites ...")
+
+            def _run():
+                for cf in in_scope_deferred:
+                    fullpath = path_for_cf(cf)
+                    hunks = (_parse_conflict_hunks(fullpath)
+                             if fullpath and os.path.isfile(fullpath)
+                             else [])
+                    hp = _hunk_first_prereqs(
+                        cf, hunks, commit_hash, upstream_repo, rhel_repo)
+                    hp["file"] = cf
+                    hunk_prereqs_by_file[cf] = hp
+                    gate_analyses.append(hp)
+                resolve_conflicts._hunk_prereqs = hunk_prereqs_by_file
+
+            if spinner_msg is False:
+                _run()
+            else:
+                with Spinner(label):
+                    _run()
+
+        # Patchpal: open the GUI first.  Pre-resolve hunk analysis used
+        # to run for ~30s *before* the banner, so the prompt looked like
+        # it appeared after the user had already finished.  Post-GUI
+        # snapshot analysis is quiet bookkeeping for Conflicts:/report.
+        if conflict_policy == "patchpal":
+            deferred_notes, deferred_files = _resolve_inscope_patchpal(
+                in_scope_deferred, rhel_repo,
+                commit_hash=commit_hash, upstream_repo=upstream_repo,
+            )
+            # User skipped / aborted from inside patchpal -- no bookkeeping.
+            if (deferred_notes
+                    and deferred_notes[0] == "skipped by user"):
+                notes.extend(deferred_notes)
+                return notes, len(oos_excluded), []
+            snaps = _load_marker_snapshots(output_dir, commit_hash) \
+                if output_dir and commit_hash else {}
+            if deferred_files:
+                status("  Recording patchpal resolution details ...")
+                _analyze_hunks_from_paths(
+                    lambda cf: snaps.get(cf) or os.path.join(rhel_repo, cf),
+                    spinner_msg=False,
+                )
+            notes.extend(deferred_notes)
+            inscope_conflicted = deferred_files
+            return notes, len(oos_excluded), inscope_conflicted
+
+        # AI / edit: analyze markers + prereq gate before resolving.
+        _analyze_hunks_from_paths(
+            lambda cf: os.path.join(rhel_repo, cf))
+        if gate_analyses:
             any_missing = any(
                 a.get("missing_prereqs") for a in gate_analyses)
             if any_missing:
@@ -8381,14 +8454,9 @@ def resolve_conflicts(rhel_repo, scope_paths, conflict_policy, rhel_ver,
                 if gate == "exit":
                     git("reset --hard HEAD", cwd=rhel_repo, check=False)
                     return ["prereq-gate:exit"], len(oos_excluded), []
-                # "continue" — proceed to resolve
+                # "continue" -- proceed to resolve
 
-        if conflict_policy == "patchpal":
-            deferred_notes, deferred_files = _resolve_inscope_patchpal(
-                in_scope_deferred, rhel_repo,
-                commit_hash=commit_hash, upstream_repo=upstream_repo,
-            )
-        elif conflict_policy == "ai":
+        if conflict_policy == "ai":
             deferred_notes, deferred_files = _resolve_inscope_ai(
                 in_scope_deferred, rhel_repo,
                 commit_hash=commit_hash, upstream_repo=upstream_repo,
@@ -9779,9 +9847,18 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
         ai_explanation = ""
         review_assisted = None
         if inscope_conflicted:
+            # Patchpal already accepted in its GUI.  Local classification
+            # below is bookkeeping for Conflicts:/report -- not another
+            # resolve step.  Skip Claude ailog for patchpal.
+            patchpal_resolver = (
+                resolver_engine == "patchpal"
+                or conflict_policy == "patchpal"
+            )
             n_files = len(inscope_conflicted)
             hunk_map = getattr(resolve_conflicts, "_hunk_prereqs", {}) or {}
-            with Spinner("Analyzing conflicts") as sp:
+            analyze_label = ("Recording resolution" if patchpal_resolver
+                             else "Analyzing conflicts")
+            with Spinner(analyze_label) as sp:
                 for fi, cf in enumerate(inscope_conflicted, 1):
                     sp.progress(f"{fi}/{n_files} files · {cf}")
                     analyses.append(
@@ -9811,7 +9888,7 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                                 f"missing commit {h[:12]} "
                                 f"(\"{s}\")")
 
-            if ailog:
+            if ailog and not patchpal_resolver:
                 total_hunks = sum(a.get("hunk_count", 0)
                                   for a in analyses)
                 if total_hunks > 20:
@@ -9826,14 +9903,13 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                         analyses, commit_hash, subject, upstream_repo,
                     )
                     sp.progress("done")
-                # Always surface SKIP when heuristic says so, even if AI
-                # omitted RECOMMENDATION or wrongly said ACCEPT.
+                # Strong empty-net-pick SKIP only; never rewrite AI ACCEPT.
                 ai_explanation = _ensure_skip_recommendation_text(
-                    analyses, ai_explanation,
+                    analyses, ai_explanation, rhel_repo=rhel_repo,
                 )
                 if ai_explanation:
                     # Replace generic per-file notes with AI versions
-                    # (exclude RECOMMENDATION: — review-menu only).
+                    # (exclude RECOMMENDATION: -- review-menu only).
                     ai_files = set()
                     ai_lines = []
                     for ai_line in ai_explanation.splitlines():
@@ -9852,9 +9928,9 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                     ]
                     conflict_notes.extend(ai_lines)
             else:
-                # No ailog — still attach heuristic SKIP for the menu/report
+                # No ailog, or patchpal -- strong empty-net-pick SKIP only
                 ai_explanation = _ensure_skip_recommendation_text(
-                    analyses, "",
+                    analyses, "", rhel_repo=rhel_repo,
                 )
 
             # Ensure Resolved-by / Assisted-by are known before review
@@ -9877,11 +9953,12 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                 rhel_repo=rhel_repo,
             )
 
-            # Auto-open net-pick review (HEAD→resolved | markers→resolved)
-            # when View resolutions is on — not the muddy full-file
-            # upstream-vs-resolved drift patch.
-            if get_config("view_resolutions") and report_path:
-                status("  Opening resolution review "
+            # Auto-open net-pick review when View resolutions is on.
+            # Skip after patchpal -- the GUI already was the review, and
+            # Conflict Review is also skipped unless SKIP is recommended.
+            if (get_config("view_resolutions") and report_path
+                    and not patchpal_resolver):
+                status("  Opening readonly resolution review "
                        "(HEAD→resolved | markers→resolved) ...")
                 _view_resolution_review(
                     output_dir, commit_hash, report_path=report_path)
@@ -9952,14 +10029,30 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
 
         # -- Post-conflict review (patch already opened if enabled) --
         if inscope_conflicted and report_path:
-            decision = _show_review_menu(
-                commit_hash, subject, analyses, report_path,
-                ai_explanation=ai_explanation,
-                resolved_by=resolved_by,
-                assisted_by=review_assisted or None,
-                output_dir=output_dir,
-                rhel_repo=rhel_repo,
+            # Patchpal already got an interactive accept/save in its GUI.
+            # Do not make the user Accept again unless SKIP is recommended
+            # (then the review menu is the safety net).
+            rec_kind, _rec_msg = _skip_recommendation(
+                analyses, ai_explanation, rhel_repo=rhel_repo)
+            patchpal_done = (
+                (resolver_engine == "patchpal"
+                 or conflict_policy == "patchpal"
+                 or (review_assisted or "") == "patchpal")
+                and rec_kind != "skip"
             )
+            if patchpal_done:
+                status("  Continuing with patchpal resolution "
+                       f"(report: {report_path})")
+                decision = "accept"
+            else:
+                decision = _show_review_menu(
+                    commit_hash, subject, analyses, report_path,
+                    ai_explanation=ai_explanation,
+                    resolved_by=resolved_by,
+                    assisted_by=review_assisted or None,
+                    output_dir=output_dir,
+                    rhel_repo=rhel_repo,
+                )
 
             if decision == "redo":
                 # Prefer restoring marker snapshots + re-resolve in editor;
@@ -10023,7 +10116,8 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
             elif decision == "skip":
                 git("reset --hard HEAD", cwd=rhel_repo, check=False)
                 _cherrypick_repo = None
-                kind, msg = _skip_recommendation(analyses, ai_explanation)
+                kind, msg = _skip_recommendation(
+                    analyses, ai_explanation, rhel_repo=rhel_repo)
                 suggested = msg if kind == "skip" else ""
                 return "skip", _user_skip_notes(suggested)
 
