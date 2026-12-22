@@ -838,12 +838,19 @@ def run(cmd, *, cwd=None, capture=True, check=True):
     )
 
 
-def run_quiet(cmd, *, cwd=None):
-    """Run a command, return (returncode, stdout, stderr)."""
+def run_quiet(cmd, *, cwd=None, stdin=subprocess.DEVNULL):
+    """Run a command, return (returncode, stdout, stderr).
+
+    stdin defaults to DEVNULL.  Toolbox ``make dist-configs`` /
+    ``rh-configs`` / ``prepare`` can invoke ``conf --syncconfig``, which
+    prompts for new CONFIG symbols; a pipe with no writer (or an
+    inherited TTY nobody is watching) wedges forever.
+    """
     r = subprocess.run(
         cmd, shell=True, cwd=cwd, env=_subprocess_env(cwd),
         encoding="utf-8", errors="replace",
         capture_output=True,
+        stdin=stdin,
     )
     return r.returncode, r.stdout, r.stderr
 
@@ -4105,32 +4112,57 @@ def _suggested_snippet_value(option):
     return "y"
 
 
+def _write_redhat_config_file(rhel_repo, snippet_dir, symbol, value):
+    """Create one redhat/configs CONFIG_* file. Return (rel, desc) or None."""
+    path = os.path.join(snippet_dir, symbol)
+    rel_root = os.path.relpath(snippet_dir, rhel_repo)
+    if os.path.exists(path):
+        warn(f"  {symbol} already exists at {rel_root}/{symbol}; "
+             f"leaving untouched")
+        return None
+    content = _snippet_content(symbol, value)
+    with open(path, "w") as fh:
+        fh.write(content)
+    rel = os.path.relpath(path, rhel_repo)
+    git(f"add -- {shlex.quote(rel)}", cwd=rhel_repo, check=False)
+    desc = "not set" if value in ("n", "not set", "unset") else f"={value}"
+    status(f"  Created {rel} ({desc})")
+    return (rel, desc)
+
+
 def _prompt_create_config_snippets(missing_options, rhel_repo):
-    """Interactively create redhat/configs snippets for new CONFIG options.
+    """Interactively create redhat/configs files for new CONFIG options.
 
     Returns a list of (relative_path, value_description) for created files.
+
+    Every new option must get a file before mkmod/rh-configs runs.
+    Leaving a symbol unanswered makes ``conf --syncconfig`` prompt on a
+    pipe and hang.  Per-option ``s`` / batch ``n`` therefore write
+    ``# CONFIG_* is not set`` stubs (editable later).
     """
     if not missing_options:
         return []
 
     snippet_dir = _default_snippet_dir(rhel_repo)
     if not snippet_dir:
-        warn("  No redhat/configs directory found; cannot create snippets.")
+        warn("  No redhat/configs directory found; cannot create files.")
         return []
 
     rel_root = os.path.relpath(snippet_dir, rhel_repo)
-    print(f"\n  {WRN}New Kconfig option(s) need redhat/configs snippets:{OFF}")
+    print(f"\n  {WRN}New Kconfig option(s) need redhat/configs file(s):{OFF}")
     for opt in missing_options:
         dflt = opt.get("default")
         dflt_disp = dflt if dflt is not None else "(none)"
         prompt = opt.get("prompt") or ""
-        extra = f" — {prompt}" if prompt else ""
+        extra = f" -- {prompt}" if prompt else ""
         print(f"    {INF}{opt['symbol']}{OFF}  "
               f"({opt['ktype']}, Kconfig default: {dflt_disp}){extra}")
     print(f"  Suggested location: {INF}{rel_root}/{OFF}")
     print(f"  {MNU}y{OFF}  Create using Kconfig defaults")
     print(f"  {MNU}e{OFF}  Create, choose value for each")
-    print(f"  {MNU}n{OFF}  Skip (leave for later)")
+    print(f"  {MNU}n{OFF}  Write all as not set (edit later)")
+    print(f"  Note: not set / skip / n all write  "
+          f"{DIM}# CONFIG_* is not set{OFF}")
     print(f"  {BLD}Choice:{OFF} ", end="", flush=True)
 
     while True:
@@ -4139,10 +4171,15 @@ def _prompt_create_config_snippets(missing_options, rhel_repo):
             print(ch if ch != '\x03' else "n")
             break
     if ch in ('n', 'N', '\x03'):
-        warn("  Skipped config snippet creation.  Remember to add:")
+        warn("  Writing redhat/configs as not set for each new option "
+             "(required so rh-configs/syncconfig cannot hang).")
+        created = []
         for opt in missing_options:
-            warn(f"    {rel_root}/{opt['symbol']}")
-        return []
+            entry = _write_redhat_config_file(
+                rhel_repo, snippet_dir, opt["symbol"], "n")
+            if entry:
+                created.append(entry)
+        return created
 
     choose_each = ch in ('e', 'E')
     created = []
@@ -4158,13 +4195,18 @@ def _prompt_create_config_snippets(missing_options, rhel_repo):
                 opts = "n/y/m"
             else:
                 opts = "n/y/m/<value>"
-            print(f"  {symbol} [{suggested}] ({opts}, s=skip): ",
+            print(f"  {symbol} [{suggested}] "
+                  f"({opts}, s=same as n -> # {symbol} is not set): ",
                   end="", flush=True)
             raw = input().strip().lower()
             if raw in ("s", "skip"):
-                info(f"  Skipped {symbol}")
-                continue
-            if raw == "":
+                # Same file content as choosing n.  Must write a file:
+                # bare skip left Kconfig without a redhat/configs answer
+                # and wedged mkmod on syncconfig.
+                value = "n"
+                info(f"  {symbol}: # {symbol} is not set  "
+                     f"(skip is the same as n)")
+            elif raw == "":
                 value = suggested
             elif raw in ("n", "y", "m") or re.match(r"^-?\d+$", raw):
                 value = raw
@@ -4172,22 +4214,10 @@ def _prompt_create_config_snippets(missing_options, rhel_repo):
                 warn(f"  Unrecognized '{raw}', using default '{suggested}'")
                 value = suggested
 
-        path = os.path.join(snippet_dir, symbol)
-        if os.path.exists(path):
-            warn(f"  {symbol} already exists at {rel_root}/{symbol}; "
-                 f"leaving untouched")
-            continue
-        content = _snippet_content(symbol, value)
-        with open(path, "w") as fh:
-            fh.write(content)
-        rel = os.path.relpath(path, rhel_repo)
-        git(f"add -- {shlex.quote(rel)}", cwd=rhel_repo, check=False)
-        if value == "n":
-            desc = "not set"
-        else:
-            desc = f"={value}"
-        status(f"  Created {rel} ({desc})")
-        created.append((rel, desc))
+        entry = _write_redhat_config_file(
+            rhel_repo, snippet_dir, symbol, value)
+        if entry:
+            created.append(entry)
     return created
 
 
@@ -10176,7 +10206,7 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                  f"({desc})")
         if not created_snippets:
             for opt in missing_cfgs:
-                info(f"  needs redhat/configs snippet for "
+                info(f"  needs redhat/configs file for "
                      f"{opt['symbol']} (Kconfig default: "
                      f"{opt['default'] if opt['default'] is not None else 'n'})")
 
