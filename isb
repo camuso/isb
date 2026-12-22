@@ -47,6 +47,16 @@ CONFLICT_POLICY_LABELS = {
     "edit": "edit",
     "abort": "abort",
 }
+
+# How to present conflict resolutions when View resolutions is on.
+VIEW_RESOLUTION_MODES = ["ask", "patchpal", "before_after", "hunks"]
+VIEW_RESOLUTION_MODE_LABELS = {
+    "ask": "ask each time",
+    "patchpal": "patchpal-style (resolved | upstream)",
+    "before_after": "before/after RHEL (pre | resolved)",
+    "hunks": "hunk diffs (unified)",
+}
+
 BUILD_POLICIES = ["conflict", "every", "none"]
 
 # EnMaaS (Anthropic-compatible) + Claude Code CLI for AI features.
@@ -92,6 +102,8 @@ CONFIG_DEFAULTS = {
     "editor": None,                   # None = VISUAL/EDITOR/vim
     "ailog": True,
     "view_resolutions": False,
+    # ask | patchpal | before_after | hunks
+    "view_resolution_mode": "ask",
     "assisted_by": "",
     "signed_off_by": "",
     "ai_provider": "enmaas",
@@ -427,6 +439,9 @@ def _format_config_field_display(field):
         return get_config(field) or "cursor"
     if field in ("ailog", "view_resolutions"):
         return "on" if get_config(field) else "off"
+    if field == "view_resolution_mode":
+        mode = get_config(field) or "ask"
+        return VIEW_RESOLUTION_MODE_LABELS.get(mode, mode)
     if field in ("ai_model_analysis", "ai_model_fix"):
         prefs = get_config(field) or []
         if isinstance(prefs, list) and prefs:
@@ -450,6 +465,7 @@ def show_user_config_status():
         "editor": "Editor",
         "ailog": "AI conflict log",
         "view_resolutions": "View resolutions",
+        "view_resolution_mode": "Resolution view",
         "ai_provider": "AI provider",
         "ai_api_key": "API key",
         "ai_api_key_env": "API key env",
@@ -461,7 +477,7 @@ def show_user_config_status():
     }
     ordered = [
         "conflict_policy", "build_policy", "editor", "ailog",
-        "view_resolutions",
+        "view_resolutions", "view_resolution_mode",
         "ai_provider", "ai_api_key", "ai_api_key_env", "ai_api_key_file",
         "ai_model_analysis", "ai_model_fix",
         "signed_off_by", "assisted_by",
@@ -1115,21 +1131,23 @@ _HELP_TOPICS = {
         textwrap.dedent("""\
             Presents the same Config menu as hotkey C in Parameters /
             session (conflict/build policy, editor, ailog, view
-            resolutions, AI provider, API key, model lists,
-            Signed-off-by / Assisted-by).  Saves to
+            resolutions, resolution view mode, AI provider, API key,
+            model lists, Signed-off-by / Assisted-by).  Saves to
             ~/.config/isb/config.json on quit.  Does not require a
             kernel tree.
 
-            Menu key v toggles View resolutions (on/off).  When on,
-            in-scope conflict resolutions auto-open the net pick
-            view: HEAD→resolved | markers→resolved (or markers alone
-            if HEAD unchanged) -- except after interactive patchpal,
-            where auto-open is skipped.  After a successful patchpal
-            resolve, Conflict Review is also skipped unless SKIP is
-            recommended (patchpal already accepted the files).
-            Full-file upstream vs resolved is review key u.  Marker
-            snapshots support Redo; review offers Accept, Edit, Redo,
-            Skip, and v/h/m/u/f/r views.
+            Menu key v toggles View resolutions (on/off).  Menu key r
+            cycles Resolution view (ask / patchpal / before_after /
+            hunks).  When View resolutions is on, in-scope conflict
+            resolutions auto-open in that style (or ask each time) --
+            except after interactive patchpal, where auto-open is
+            skipped.  patchpal = resolved|upstream (real files);
+            before_after = pre-resolve|resolved; hunks = unified
+            diffs of real changes (not a vimdiff of two .diff files).
+            After a successful patchpal resolve, Conflict Review is
+            also skipped unless SKIP is recommended.  Marker snapshots
+            support Redo; review offers Accept, Edit, Redo, Skip, and
+            v/p/b/d/h/m/u/r views.
 
             View current values without editing:  isb status
         """),
@@ -1475,15 +1493,16 @@ _HELP_TOPICS = {
 
               1. format-patch the current series
               2. rewrite each patch message (JIRA, SOB, CVE, …)
-                 — redhat/configs commits keep Upstream status:
-                   RHEL-only and refreshed config-only bodies
+                 and refresh Conflicts: path classifications;
+                 redhat/configs commits keep Upstream status:
+                 RHEL-only and refreshed config-only bodies
               3. git reset --hard to the session base
               4. git am the rewritten patches
               5. recreate patches/, Omitted-fixes, and
                  mr-description.txt (full Phase 5)
 
-            Also available as hotkey 'p' in the Parameters menu.
-            Legacy flag --regen is accepted as an alias.
+            Same path as Parameters menu 'p' (shared series-base
+            resolution).  Legacy flag --regen is accepted as an alias.
         """),
     ),
     "ailog": (
@@ -2422,6 +2441,7 @@ _CONFIG_MENU_FIELDS = [
     ("e", "editor",            "Editor",           "text"),
     ("i", "ailog",             "AI conflict log",  "toggle"),
     ("v", "view_resolutions",  "View resolutions", "toggle"),
+    ("r", "view_resolution_mode", "Resolution view", "cycle"),
     ("p", "ai_provider",       "AI provider",      "provider"),
     ("k", "ai_api_key",        "API key",          "apikey"),
     ("m", "ai_model_analysis", "Analysis models",  "modellist"),
@@ -2655,6 +2675,7 @@ def show_config_menu(params):
         "conflict_policy": CONFLICT_POLICIES,
         "build_policy": BUILD_POLICIES,
         "ai_provider": AI_PROVIDERS,
+        "view_resolution_mode": VIEW_RESOLUTION_MODES,
     }
 
     while True:
@@ -2688,6 +2709,9 @@ def show_config_menu(params):
                                        f"{WRN}(requires key/sdk) **{OFF}")
                         else:
                             display = plabel
+                elif field == "view_resolution_mode":
+                    mode = val if val in VIEW_RESOLUTION_MODES else "ask"
+                    display = VIEW_RESOLUTION_MODE_LABELS.get(mode, mode)
                 else:
                     display = val if val else f"{WRN}(not set){OFF}"
             elif ftype == "toggle":
@@ -2769,6 +2793,9 @@ def show_config_menu(params):
                 elif nxt == "ai" and not _ai_provider_available():
                     warn("  AI provider needs claude CLI + EnMaaS key "
                          "(press k to configure)")
+            elif field == "view_resolution_mode":
+                status(f"  {label}: "
+                       f"{VIEW_RESOLUTION_MODE_LABELS.get(nxt, nxt)}")
             else:
                 status(f"  {label}: {nxt}")
             continue
@@ -5439,9 +5466,11 @@ def _materialize_resolution_pair(rhel_repo, upstream_repo, meta, file_entry,
     """
     rel = file_entry["file"]
     uh = meta.get("upstream")
-    safe = rel.replace("/", "__")
-    up_path = os.path.join(tmpdir, f"upstream--{safe}")
-    rh_path = os.path.join(tmpdir, f"rhel--{safe}")
+    # Short basenames: each review uses a private tmpdir, and long
+    # paths make vim print a hit-enter prompt before the UI appears.
+    base = os.path.basename(rel) or "file"
+    up_path = os.path.join(tmpdir, f"upstream-{base}")
+    rh_path = os.path.join(tmpdir, f"resolved-{base}")
 
     # Upstream blob: prefer dedicated upstream repo, else RHEL objects
     up_content = None
@@ -5515,22 +5544,34 @@ def _restore_terminal_size(saved):
 
 
 def _side_by_side_argv(left, right, left_label="upstream",
-                       right_label="rhel-resolved"):
-    """Build argv for a side-by-side diff of *left* vs *right*."""
+                       right_label="rhel-resolved", *, use_diff=True):
+    """Build argv for a side-by-side view of *left* | *right*.
+
+    When *use_diff* is True (default), open a real file-vs-file diff
+    (vim ``-d``, VS Code ``--diff``, ediff).  When False, open both
+    buffers side-by-side without diff highlighting — for reading two
+    independent unified-diff documents, not for diffing those docs
+    against each other.
+    """
     argv = _editor_argv()
     name = os.path.basename(argv[0]) if argv else "vim"
 
     if name in ("vim", "vim.basic", "vim.nox", "vim.tiny",
                 "nvim", "neovim", "gvim"):
-        # -d diff, -O vertical split (side-by-side), -R readonly
-        cmd = argv + ["-d", "-O", "-R", left, right]
-        # Set buffer names for clarity in the statusline
+        # -O vertical split; -R readonly; -d only when comparing sources.
+        # --cmd shortmess+=F runs before files load so the long /tmp
+        # path does not trigger vim's "Press ENTER to continue" prompt.
+        flags = ["-d", "-O", "-R"] if use_diff else ["-O", "-R"]
+        cmd = (argv + ["--cmd", "set shortmess+=F"]
+               + flags + [left, right])
+        # Rename buffers silently; redraw clears any leftover hit-enter
         cmd += [
-            "-c", f"file {left_label}",
+            "-c", f"silent! file {left_label}",
             "-c", "wincmd l",
-            "-c", f"file {right_label}",
+            "-c", f"silent! file {right_label}",
             "-c", "wincmd h",
             "-c", "wincmd =",
+            "-c", "redraw!",
         ]
         if name == "gvim":
             # Stay in foreground until the GUI window closes
@@ -5538,16 +5579,24 @@ def _side_by_side_argv(left, right, left_label="upstream",
         return cmd
 
     if name in ("code", "code-insiders"):
-        return argv + ["--wait", "--diff", left, right]
+        if use_diff:
+            return argv + ["--wait", "--diff", left, right]
+        return argv + ["--wait", "-n", left, right]
 
     if name in ("emacs", "emacsclient"):
-        lisp = (f'(ediff-files "{left}" "{right}")')
+        if use_diff:
+            lisp = (f'(ediff-files "{left}" "{right}")')
+        else:
+            lisp = (f'(progn (find-file-read-only "{left}")'
+                    f' (split-window-right)'
+                    f' (other-window 1)'
+                    f' (find-file-read-only "{right}"))')
         if name == "emacsclient":
             return argv + ["-c", "-a", "", "-e", lisp]
         return argv + ["--eval", lisp]
 
-    # Generic fallback: vimdiff if available, else open both files
-    if shutil.which("vimdiff"):
+    # Generic fallback
+    if use_diff and shutil.which("vimdiff"):
         return ["vimdiff", "-O", "-R", left, right]
     return argv + [left, right]
 
@@ -5582,14 +5631,18 @@ def _spawn_gui_terminal(argv, cols=SIDE_BY_SIDE_COLS, rows=60):
 
 
 def _run_side_by_side_viewer(left, right, left_label, right_label,
-                             cleanup_dir=None):
+                             cleanup_dir=None, *, use_diff=True):
     """Open left|right side-by-side in the editor.
 
     Prefer the current terminal (widening to SIDE_BY_SIDE_COLS when
     needed).  If the TTY is still too narrow and a display is available,
     spawn a new wide terminal.  GUI editors are launched in-process.
+
+    *use_diff* selects file-vs-file diff highlighting (True) vs plain
+    side-by-side buffers (False — for two unified-diff documents).
     """
-    cmd = _side_by_side_argv(left, right, left_label, right_label)
+    cmd = _side_by_side_argv(
+        left, right, left_label, right_label, use_diff=use_diff)
     restore = None
     try:
         if _editor_is_gui(cmd):
@@ -5699,57 +5752,242 @@ def _view_markers_delta_patch(output_dir, commit_hash):
         patch, "conflict edit (markers → resolved)")
 
 
-def _view_resolution_review(output_dir, commit_hash, report_path=None):
-    """Open the net-backport view for conflict review.
+def _conflict_review_files(analyses=None, output_dir=None, commit_hash=None):
+    """Ordered list of conflicted relpaths for this review."""
+    files = []
+    seen = set()
+    if analyses:
+        for a in analyses:
+            rel = a.get("file")
+            if rel and rel not in seen:
+                files.append(rel)
+                seen.add(rel)
+    if not files and output_dir and commit_hash:
+        snaps = _load_marker_snapshots(output_dir, commit_hash)
+        files = sorted(snaps.keys())
+    return files
 
-    Always prefer side-by-side when both patch files exist:
-      - Left:  HEAD → resolved  (net pick; may be an empty stub
-        explaining that RHEL matched HEAD)
-      - Right: markers → resolved  (conflict-site edits)
 
-    Full upstream-vs-resolved stays on review key ``u``.
+def _pick_view_resolution_mode(*, force_ask=False):
+    """Return patchpal | before_after | hunks, or None if skipped."""
+    mode = get_config("view_resolution_mode") or "ask"
+    if not force_ask and mode in ("patchpal", "before_after", "hunks"):
+        return mode
+    print(f"\n  {BLD}Resolution view:{OFF}")
+    print(f"  {MNU}p{OFF}  Patchpal-style  "
+          f"(left=RHEL resolved, right=upstream)")
+    print(f"  {MNU}b{OFF}  Before/after RHEL  "
+          f"(left=pre-resolve, right=resolved)")
+    print(f"  {MNU}h{OFF}  Hunk diffs  "
+          f"(unified diffs of real changes; not a diff-of-patches)")
+    print(f"  {MNU}s{OFF}  Skip")
+    print(f"\n  {BLD}Choice:{OFF} ", end="", flush=True)
+    ch = _getch()
+    print(ch)
+    if ch in ('p', 'P'):
+        return "patchpal"
+    if ch in ('b', 'B'):
+        return "before_after"
+    if ch in ('h', 'H'):
+        return "hunks"
+    return None
+
+
+def _view_patchpal_style(rhel_repo, upstream_repo, commit_hash, files,
+                         report_path=None):
+    """Patchpal-like review: left=RHEL resolved, right=upstream.
+
+    Diff-highlights the actual source files (not .diff documents).
     """
-    head_patch = None
-    markers_patch = None
-    if output_dir and commit_hash:
-        cand = _rhel_delta_patch_path(output_dir, commit_hash)
-        if cand and os.path.isfile(cand):
-            head_patch = cand
-        cand = _markers_delta_patch_path(output_dir, commit_hash)
-        if cand and os.path.isfile(cand):
-            markers_patch = cand
+    if not files and report_path and os.path.isfile(report_path):
+        # Fall back to report materialization (browse / offline)
+        _view_conflict_report_side_by_side(
+            report_path, prompt=False, patchpal_order=True)
+        return
+    if not files:
+        warn("  No conflicted files to view.")
+        return
+    uh = (commit_hash or "upstream")[:12]
+    for rel in files:
+        tmpdir = tempfile.mkdtemp(prefix="isb-pp-")
+        base = os.path.basename(rel) or "file"
+        left = os.path.join(tmpdir, f"resolved-{base}")
+        right = os.path.join(tmpdir, f"upstream-{base}")
 
-    if head_patch and markers_patch:
-        if _patch_has_diff_body(head_patch):
-            info("  Side-by-side: left=HEAD→resolved (net pick), "
-                 "right=markers→resolved (conflict edits)")
-        else:
-            info("  Side-by-side: left=HEAD→resolved (empty — kept "
-                 "prior RHEL), right=markers→resolved")
+        # Left: live resolved worktree (or index / HEAD blob)
+        rh = None
+        wt = os.path.join(rhel_repo, rel) if rhel_repo else ""
+        if wt and os.path.isfile(wt):
+            shutil.copy2(wt, left)
+            rh = left
+        elif rhel_repo:
+            blob = None
+            r = git(f"show :0:{shlex.quote(rel)}",
+                    cwd=rhel_repo, check=False)
+            if r.returncode == 0:
+                blob = r.stdout
+            if blob is None:
+                blob = _git_show_blob(rhel_repo, "HEAD", rel)
+            if blob is not None:
+                with open(left, "w", encoding="utf-8") as fh:
+                    fh.write(blob)
+                rh = left
+
+        # Right: upstream version at the cherry-picked commit
+        up = None
+        if commit_hash:
+            for repo in (upstream_repo, rhel_repo):
+                blob = _git_show_blob(repo, commit_hash, rel)
+                if blob is not None:
+                    with open(right, "w", encoding="utf-8") as fh:
+                        fh.write(blob)
+                    up = right
+                    break
+
+        if not rh or not up:
+            warn(f"  Could not materialize resolved|upstream for {rel}")
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            continue
+        info(f"  Viewing {rel}  "
+             f"(left=RHEL resolved, right=upstream {uh})")
         _run_side_by_side_viewer(
-            head_patch, markers_patch,
+            left, right,
+            f"resolved-{os.path.basename(rel)}",
+            f"upstream-{uh}-{os.path.basename(rel)}",
+            cleanup_dir=tmpdir,
+            use_diff=True,
+        )
+
+
+def _view_before_after_rhel(rhel_repo, output_dir, commit_hash, files):
+    """Before/after RHEL: left=pre-resolve (markers or HEAD), right=resolved."""
+    if not files:
+        warn("  No conflicted files to view.")
+        return
+    snaps = _load_marker_snapshots(output_dir, commit_hash) \
+        if output_dir and commit_hash else {}
+    for rel in files:
+        tmpdir = tempfile.mkdtemp(prefix="isb-ba-")
+        base = os.path.basename(rel) or "file"
+        left = os.path.join(tmpdir, f"before-{base}")
+        right = os.path.join(tmpdir, f"resolved-{base}")
+        left_label = "pre-resolve"
+
+        if rel in snaps and os.path.isfile(snaps[rel]):
+            shutil.copy2(snaps[rel], left)
+            left_label = "markers"
+        elif rhel_repo:
+            blob = _git_show_blob(rhel_repo, "HEAD", rel)
+            if blob is not None:
+                with open(left, "w", encoding="utf-8") as fh:
+                    fh.write(blob)
+                left_label = "HEAD"
+            else:
+                warn(f"  No pre-resolve copy for {rel}")
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                continue
+        else:
+            warn(f"  No pre-resolve copy for {rel}")
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            continue
+
+        wt = os.path.join(rhel_repo, rel) if rhel_repo else ""
+        if wt and os.path.isfile(wt):
+            shutil.copy2(wt, right)
+        elif rhel_repo:
+            r = git(f"show :0:{shlex.quote(rel)}",
+                    cwd=rhel_repo, check=False)
+            if r.returncode != 0:
+                warn(f"  No resolved copy for {rel}")
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                continue
+            with open(right, "w", encoding="utf-8") as fh:
+                fh.write(r.stdout)
+        else:
+            warn(f"  No resolved copy for {rel}")
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            continue
+
+        info(f"  Viewing {rel}  "
+             f"(left={left_label}, right=RHEL resolved)")
+        _run_side_by_side_viewer(
+            left, right,
+            f"{left_label}-{os.path.basename(rel)}",
+            f"resolved-{os.path.basename(rel)}",
+            cleanup_dir=tmpdir,
+            use_diff=True,
+        )
+
+
+def _view_hunk_diffs(output_dir, commit_hash):
+    """Open real unified hunk diffs (not a vimdiff of two .diff files).
+
+    Prefers side-by-side reading of HEAD→resolved and upstream-vs-resolved
+    with ``use_diff=False`` so each pane is an independent patch.
+    """
+    if not output_dir or not commit_hash:
+        warn("  No hunk diffs available.")
+        return
+    head_p = _rhel_delta_patch_path(output_dir, commit_hash)
+    up_p = _resolution_patch_path(output_dir, commit_hash)
+    mark_p = _markers_delta_patch_path(output_dir, commit_hash)
+    left = head_p if head_p and os.path.isfile(head_p) else None
+    right = up_p if up_p and os.path.isfile(up_p) else None
+    if left and right:
+        info("  Hunk diffs: left=HEAD→resolved, "
+             "right=upstream vs resolved "
+             "(plain side-by-side; not a diff-of-patches)")
+        _run_side_by_side_viewer(
+            left, right,
             "1-HEAD-vs-resolved",
-            "2-markers-vs-resolved",
+            "2-upstream-vs-resolved",
             cleanup_dir=None,
+            use_diff=False,
         )
         return
-    if head_patch and _patch_has_diff_body(head_patch):
-        info("  Opening HEAD→resolved (net cherry-pick effect)")
-        _open_readonly_in_editor(
-            head_patch, "RHEL delta (HEAD vs resolved)")
+    for path, label in (
+        (left, "HEAD→resolved"),
+        (right, "upstream vs resolved"),
+        (mark_p if mark_p and os.path.isfile(mark_p) else None,
+         "markers→resolved"),
+    ):
+        if path:
+            _open_readonly_in_editor(path, label)
+            return
+    warn("  No hunk diff files available.")
+
+
+def _view_resolution_review(output_dir, commit_hash, report_path=None,
+                            analyses=None, rhel_repo=None,
+                            upstream_repo=None, *, force_ask=False):
+    """Open a conflict-resolution review in the user's preferred style.
+
+    Modes (Config → Resolution view, or ask each time):
+      - patchpal:     left=RHEL resolved, right=upstream (real files)
+      - before_after: left=pre-resolve, right=resolved (real files)
+      - hunks:        unified diffs of the actual changes
+
+    Never vimdiffs two ``.diff`` documents against each other.
+    """
+    if not rhel_repo or not upstream_repo:
+        rr, ur, _od = _resolve_backport_context()
+        rhel_repo = rhel_repo or rr
+        upstream_repo = upstream_repo or ur
+
+    mode = _pick_view_resolution_mode(force_ask=force_ask)
+    if not mode:
         return
-    if markers_patch and _patch_has_diff_body(markers_patch):
-        info("  Opening markers→resolved (conflict edits)")
-        _open_readonly_in_editor(
-            markers_patch, "conflict edit (markers → resolved)")
-        return
-    if head_patch:
-        _open_readonly_in_editor(head_patch, "RHEL delta")
-        return
-    if report_path and os.path.isfile(report_path):
-        _open_readonly_in_editor(report_path, "conflict report")
-        return
-    warn("  No resolution review patches available.")
+
+    files = _conflict_review_files(analyses, output_dir, commit_hash)
+    if mode == "patchpal":
+        _view_patchpal_style(
+            rhel_repo, upstream_repo, commit_hash, files,
+            report_path=report_path)
+    elif mode == "before_after":
+        _view_before_after_rhel(
+            rhel_repo, output_dir, commit_hash, files)
+    else:
+        _view_hunk_diffs(output_dir, commit_hash)
 
 
 def _view_marker_snapshots(output_dir, commit_hash, analyses=None,
@@ -5785,13 +6023,13 @@ def _view_marker_snapshots(output_dir, commit_hash, analyses=None,
         snap = snaps[rel]
         tmpdir = tempfile.mkdtemp(prefix="isb-markers-")
         # Left = markers; right = current resolved worktree (or report)
-        left = os.path.join(tmpdir, f"markers--{rel.replace('/', '__')}")
+        base = os.path.basename(rel) or "file"
+        left = os.path.join(tmpdir, f"markers-{base}")
         shutil.copy2(snap, left)
         right = None
         wt = os.path.join(rhel_repo, rel) if rhel_repo else ""
         if wt and os.path.isfile(wt):
-            right = os.path.join(
-                tmpdir, f"rhel--{rel.replace('/', '__')}")
+            right = os.path.join(tmpdir, f"resolved-{base}")
             shutil.copy2(wt, right)
         if not right:
             warn(f"  No resolved copy for {rel}; opening markers only.")
@@ -5807,17 +6045,19 @@ def _view_marker_snapshots(output_dir, commit_hash, analyses=None,
             f"markers-{os.path.basename(rel)}",
             f"rhel-resolved-{os.path.basename(rel)}",
             cleanup_dir=tmpdir,
+            use_diff=True,
         )
 
 
 def _view_conflict_report_side_by_side(report_path, params=None,
-                                       files=None, prompt=True):
-    """Open upstream vs RHEL-resolved side-by-side for one report.
+                                       files=None, prompt=True,
+                                       *, patchpal_order=True):
+    """Open RHEL-resolved vs upstream side-by-side for one report.
 
-    *files* limits which report File: entries to show (default: all).
-    When *prompt* is False (auto-view after resolve), every file is
-    shown in turn with no interactive picker.
-    Falls back to the text report if materialization fails.
+    Default *patchpal_order* matches patchpal: left=resolved,
+    right=upstream.  *files* limits which report File: entries to show
+    (default: all).  When *prompt* is False, every file is shown in
+    turn with no interactive picker.
     """
     rhel_repo, upstream_repo, _out = _resolve_backport_context(params)
     meta = _parse_conflict_report(report_path)
@@ -5870,13 +6110,22 @@ def _view_conflict_report_side_by_side(report_path, params=None,
             subprocess.run(f"{editor} {shlex.quote(report_path)}",
                            shell=True)
             continue
-        left_label = f"upstream-{uh}-{os.path.basename(fe['file'])}"
-        right_label = f"rhel-resolved-{os.path.basename(fe['file'])}"
-        info(f"  Viewing {fe['file']}  "
-             f"(left=upstream {uh}, right=RHEL resolved)")
+        if patchpal_order:
+            left, right = rh_path, up_path
+            left_label = f"resolved-{os.path.basename(fe['file'])}"
+            right_label = f"upstream-{uh}-{os.path.basename(fe['file'])}"
+            info(f"  Viewing {fe['file']}  "
+                 f"(left=RHEL resolved, right=upstream {uh})")
+        else:
+            left, right = up_path, rh_path
+            left_label = f"upstream-{uh}-{os.path.basename(fe['file'])}"
+            right_label = f"rhel-resolved-{os.path.basename(fe['file'])}"
+            info(f"  Viewing {fe['file']}  "
+                 f"(left=upstream {uh}, right=RHEL resolved)")
         _run_side_by_side_viewer(
-            up_path, rh_path, left_label, right_label,
+            left, right, left_label, right_label,
             cleanup_dir=tmpdir,
+            use_diff=True,
         )
 
 
@@ -6452,8 +6701,27 @@ def _group_prereq_series(missing_list):
 _sdk_warned = False
 
 def _find_claude_cli():
-    """Return path to the Claude Code CLI, or None."""
-    return shutil.which("claude")
+    """Return path to the Claude Code CLI, or None.
+
+    Claude Code's installer puts the binary in ``~/.local/bin/claude``,
+    which is often missing from non-login PATH.  Search PATH first, then
+    well-known install locations (and ``$CLAUDE_CLI`` if set).
+    """
+    override = os.environ.get("CLAUDE_CLI", "").strip()
+    if override and os.path.isfile(override) and os.access(override, os.X_OK):
+        return override
+    found = shutil.which("claude")
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    for candidate in (
+        os.path.join(home, ".local", "bin", "claude"),
+        os.path.join(home, "bin", "claude"),
+        "/usr/local/bin/claude",
+    ):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def _ai_provider_available(provider=None):
@@ -6480,8 +6748,9 @@ def _ai_provider_available(provider=None):
         if not _find_claude_cli():
             if not _sdk_warned:
                 _sdk_warned = True
-                warn("  Claude Code CLI ('claude') not found in PATH. "
-                     "Falling back to simpler conflict notes.")
+                warn("  Claude Code CLI ('claude') not found in PATH "
+                     "or ~/.local/bin.  Falling back to simpler conflict "
+                     "notes.")
             return False
         return True
 
@@ -6609,6 +6878,15 @@ def _claude_code_env():
         # EnMaaS expects Bearer; Claude Code also honors ANTHROPIC_API_KEY.
         env["ANTHROPIC_AUTH_TOKEN"] = key
         env["ANTHROPIC_API_KEY"] = key
+    # Ensure the directory holding the claude binary is on PATH so any
+    # child re-exec of "claude" works even when ~/.local/bin was missing
+    # from the parent shell.
+    claude = _find_claude_cli()
+    if claude:
+        claude_dir = os.path.dirname(os.path.realpath(claude))
+        path = env.get("PATH", "")
+        if claude_dir and f":{claude_dir}:" not in f":{path}:":
+            env["PATH"] = f"{claude_dir}:{path}" if path else claude_dir
     # Force Anthropic Messages via EnMaaS — do not inherit Vertex/Bedrock
     # provider selection from the user's shell (causes GCP credential errors).
     for name in (
@@ -7281,14 +7559,18 @@ def _show_review_menu(commit_hash, subject, analyses, report_path,
         print(f"  {MNU}2{OFF}  Redo resolution "
               f"(restore conflict markers)")
         print(f"  {MNU}3{OFF}  Abort this cherry-pick")
-        print(f"  {MNU}v{OFF}  View net pick "
-              f"(HEAD→resolved | markers→resolved)")
-        print(f"  {MNU}h{OFF}  View HEAD→resolved only")
-        print(f"  {MNU}m{OFF}  View markers→resolved "
-              f"(files or patch)")
-        print(f"  {MNU}u{OFF}  View upstream vs resolved "
-              f"(full-file drift)")
-        print(f"  {MNU}f{OFF}  View full-file upstream | resolved")
+        print(f"  {MNU}v{OFF}  View resolution "
+              f"(ask / preferred style)")
+        print(f"  {MNU}p{OFF}  Patchpal-style  "
+              f"(resolved | upstream)")
+        print(f"  {MNU}b{OFF}  Before/after RHEL  "
+              f"(pre-resolve | resolved)")
+        print(f"  {MNU}d{OFF}  Hunk diffs  "
+              f"(unified; not a diff-of-patches)")
+        print(f"  {MNU}h{OFF}  HEAD→resolved hunks only")
+        print(f"  {MNU}m{OFF}  Markers→resolved "
+              f"(before/after files)")
+        print(f"  {MNU}u{OFF}  Upstream vs resolved hunks")
         print(f"  {MNU}r{OFF}  View text conflict report")
         print(f"\n  {BLD}Choice:{OFF} ", end="", flush=True)
 
@@ -7332,29 +7614,43 @@ def _show_review_menu(commit_hash, subject, analyses, report_path,
             return "redo"
         elif ch in ('v', 'V'):
             _view_resolution_review(
-                output_dir, commit_hash, report_path=report_path)
+                output_dir, commit_hash, report_path=report_path,
+                analyses=analyses, rhel_repo=rhel_repo,
+                force_ask=True)
+            continue
+        elif ch in ('p', 'P'):
+            _view_patchpal_style(
+                rhel_repo,
+                (_session or {}).get("upstream_repo"),
+                commit_hash,
+                _conflict_review_files(
+                    analyses, output_dir, commit_hash),
+                report_path=report_path,
+            )
+            continue
+        elif ch in ('b', 'B'):
+            _view_before_after_rhel(
+                rhel_repo, output_dir, commit_hash,
+                _conflict_review_files(
+                    analyses, output_dir, commit_hash),
+            )
+            continue
+        elif ch in ('d', 'D'):
+            _view_hunk_diffs(output_dir, commit_hash)
             continue
         elif ch in ('h', 'H'):
             _view_rhel_delta_patch(output_dir, commit_hash)
             continue
         elif ch in ('m', 'M'):
-            # Prefer the markers→resolved patch; fall back to file view
-            mark_p = (_markers_delta_patch_path(output_dir, commit_hash)
-                      if output_dir else None)
-            if _patch_has_diff_body(mark_p):
-                _view_markers_delta_patch(output_dir, commit_hash)
-            else:
-                _view_marker_snapshots(
-                    output_dir, commit_hash, analyses=analyses,
-                    vs_resolved=True)
+            _view_before_after_rhel(
+                rhel_repo, output_dir, commit_hash,
+                _conflict_review_files(
+                    analyses, output_dir, commit_hash),
+            )
             continue
         elif ch in ('u', 'U'):
             _view_resolution_patch(
                 output_dir, commit_hash, report_path=report_path)
-            continue
-        elif ch in ('f', 'F'):
-            _view_conflict_report_side_by_side(
-                report_path, prompt=True)
             continue
         elif ch in ('r', 'R'):
             editor = _get_editor()
@@ -7814,7 +8110,16 @@ def _resolve_inscope_ai(in_scope_conflicts, rhel_repo,
     Returns (notes, conflicted_files).
     """
     if not _ai_available():
-        warn("  Claude AI Rule requires Claude Code CLI + EnMaaS API key.")
+        if not _find_claude_cli():
+            warn("  Claude Code CLI ('claude') not found in PATH or "
+                 "~/.local/bin (set CLAUDE_CLI or install Claude Code).")
+        elif not _get_api_key("enmaas"):
+            env_name = get_config("ai_api_key_env") or "ENMAAS_API_KEY"
+            warn(f"  EnMaaS API key missing ({env_name} or "
+                 f"~/.config/isb/api-keys/enmaas).")
+        else:
+            warn("  Claude AI Rule requires Claude Code CLI + EnMaaS "
+                 "API key.")
         warn("  Falling back to editor.")
         return _resolve_inscope_edit(in_scope_conflicts, rhel_repo,
                                      commit_hash=commit_hash,
@@ -10066,15 +10371,17 @@ def cherry_pick_commit(commit_hash, upstream_repo, rhel_repo, scope_paths,
                 rhel_repo=rhel_repo,
             )
 
-            # Auto-open net-pick review when View resolutions is on.
+            # Auto-open resolution review when View resolutions is on.
             # Skip after patchpal -- the GUI already was the review, and
             # Conflict Review is also skipped unless SKIP is recommended.
             if (get_config("view_resolutions") and report_path
                     and not patchpal_resolver):
-                status("  Opening readonly resolution review "
-                       "(HEAD→resolved | markers→resolved) ...")
+                status("  Opening resolution review ...")
                 _view_resolution_review(
-                    output_dir, commit_hash, report_path=report_path)
+                    output_dir, commit_hash, report_path=report_path,
+                    analyses=analyses, rhel_repo=rhel_repo,
+                    upstream_repo=upstream_repo,
+                )
 
         with Spinner("Scoping and indexing ..."):
             removed = scope_index(rhel_repo, scope_paths, exclude_paths)

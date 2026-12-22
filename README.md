@@ -71,7 +71,7 @@ RHEL-compliant commit messages suitable for merge requests.
   do not get a Conflicts stanza.
 - **Resolved-by / Assisted-by** : when there *was* a conflict,
   non-interactive isb AI ends `Conflicts:` with
-  `  Resolved-by: isb/cursor` or `  Resolved-by: isb/cursor/<model>`
+  `  Resolved-by: isb/enmaas` or `  Resolved-by: isb/enmaas/<model>`
   when an agent ran. Interactive patchpal uses `Assisted-by: patchpal`
   (not Resolved-by). Manual in-scope editor resolutions omit both.
 - **New Kconfig detection** : Phase 3 parses each commit's Kconfig diff
@@ -103,14 +103,21 @@ RHEL-compliant commit messages suitable for merge requests.
   session, or when prompted by `isb new`). For **Assisted-by** /
   **Signed-off-by** (`a` / `s` in Config): Enter keeps the current
   value; type `-` (or `none` / `clear`) to clear the field. Config
-  menu `v` toggles **View resolutions** (on/off). When on,
-  every in-scope conflict resolution auto-opens the **net pick**
-  view side-by-side: HEAD→resolved (clean merges + fixes that
-  changed RHEL; left pane may be an empty stub if RHEL matched
-  HEAD) and markers→resolved (conflict-site edits). Full-file
-  upstream vs resolved drift stays on review `u`. Conflicted files
-  are snapshotted for Redo. Review: Accept, Edit, Redo, Skip;
-  `v`/`h`/`m`/`u`/`f`/`r`. Backport progress is `isb progress`.
+  menu `v` toggles **View resolutions** (on/off). Menu `r` cycles
+  **Resolution view** (`ask` / `patchpal` / `before_after` /
+  `hunks`). When View resolutions is on, every in-scope conflict
+  resolution auto-opens a review in that style (or asks each time
+  when set to `ask`):
+  - **patchpal** — left=RHEL resolved, right=upstream (real sources,
+    like patchpal)
+  - **before_after** — left=pre-resolve (markers/HEAD), right=resolved
+  - **hunks** — unified diffs of the actual changes (plain
+    side-by-side; never a vimdiff of two `.diff` files)
+  Conflict Review keys: Accept / Edit / Redo / Skip;
+  `v` (ask/preferred), `p` (patchpal), `b` (before/after),
+  `d` (hunk diffs), `h`/`u` (single unified diffs), `m`, `r`.
+  Conflicted files are snapshotted for Redo. Backport progress is
+  `isb progress`.
 - **Resumable** : interrupted runs save progress and resume with
   `isb continue` (or plain `isb`). On resume — and after `isb reset` /
   interactive reset — you are offered a chance to review/edit
@@ -134,7 +141,10 @@ RHEL-compliant commit messages suitable for merge requests.
 - **Regen** : `isb regen` (or Parameters menu `p`) rewrites series
   messages via format-patch → `reset --hard` base → `git am`, then
   recreates `patches/`, `Omitted-fixes`, and `mr-description.txt`.
-  `redhat/configs` commits keep `Upstream status: RHEL-only`.
+  Both entry points resolve the series base and refresh `Conflicts:`
+  path classifications (e.g. `kept RHEL ...` wording) against each
+  RHEL commit tree. `redhat/configs` commits keep
+  `Upstream status: RHEL-only`.
 - **Skip → omit_commits.txt** : user skips prompt for a reason; automatic
   isb/AI omits (inapplicable, already applied, etc.) record their reason.
   Both rewrite `omit_commits.txt` (and trim `keep_commits.txt`) immediately.
@@ -170,7 +180,7 @@ RHEL-compliant commit messages suitable for merge requests.
   - Missing prerequisites grouped by series when they share keywords
   - Known upstream-only APIs flagged via `api-replacements.json`
   - Function names and change characterization
-    (e.g. `added return value capture in sev_init()`)
+    (e.g. `kept RHEL return value capture`)
   - Ends with `  Resolved-by: isb/enmaas[/<model>]` for non-interactive
     isb AI; interactive patchpal gets `Assisted-by: patchpal` instead
 - **Commit review with omit toggle** : the interactive commit review
@@ -253,8 +263,9 @@ records only that path in `config.json`.
 
 Manual setup:
 
-1. Install the Claude Code CLI and ensure `claude` is on `$PATH`
-   (e.g. Anthropic’s `claude-code` dnf package).
+1. Install the Claude Code CLI (e.g. Anthropic’s installer or
+   `claude-code` package). isb finds `claude` on `$PATH`, or in
+   `~/.local/bin` / `~/bin`, or via `$CLAUDE_CLI`.
 2. Create an EnMaaS API key from the EnMaaS / P&GE tooling portal
    (see the EnMaaS page on The Source).
 3. Either paste via Config (`C` → `k`), or write a key file:

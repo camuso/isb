@@ -107,7 +107,7 @@ Known upstream-only APIs flagged via
 .BR api\-replacements.json .
 .IP \(bu 2
 Function names and change characterization
-(e.g.\& \fIadded return value capture in sev_init()\fR).
+(e.g.\& \fIkept RHEL return value capture\fR).
 .IP \(bu 2
 When in-scope conflicts were resolved by automation, the stanza ends with
 .BR Resolved\-by:\ isb/enmaas[/<model>]
@@ -189,9 +189,9 @@ or commits that only create a follow\-up
 snippet — do not get a Conflicts stanza.
 When there was a conflict, non\-interactive isb AI ends the stanza with
 an indented
-.BR Resolved\-by:\ isb/cursor
+.BR Resolved\-by:\ isb/enmaas
 or
-.BI Resolved\-by:\ isb/cursor/ <model>
+.BI Resolved\-by:\ isb/enmaas/ <model>
 when an agent ran.
 Interactive patchpal resolutions use
 .B Assisted\-by:\ patchpal
@@ -302,11 +302,34 @@ Menu key
 toggles
 .B View resolutions
 (on/off).
-When on, every in\-scope conflict resolution auto\-opens the net
-pick view: HEAD\to resolved side\-by\-side with markers\to resolved
-(or markers alone when HEAD was unchanged). Full\-file upstream vs
-resolved drift remains available from the review menu
-.RB ( u ).
+Menu key
+.B r
+cycles
+.B Resolution view
+among
+.BR ask ,
+.BR patchpal ,
+.BR before_after ,
+and
+.BR hunks .
+When View resolutions is on, every in\-scope conflict resolution
+auto\-opens a review in that style (or asks each time when set to
+.BR ask ):
+.RS
+.IP \(bu 2
+.B patchpal
+— left=RHEL resolved, right=upstream (real source files, like
+.BR patchpal (1) )
+.IP \(bu 2
+.B before_after
+— left=pre\-resolve (conflict markers or HEAD), right=resolved
+.IP \(bu 2
+.B hunks
+— unified diffs of the actual changes, shown side\-by\-side without
+diff\-highlighting two
+.B .diff
+documents against each other
+.RE
 For text fields
 .B Assisted\-by
 .RB ( a )
@@ -325,9 +348,20 @@ Conflicted files are snapshotted with markers under
 for Redo.
 The conflict review menu offers Accept, Edit (tweak resolved files),
 Redo (restore markers), and Skip; keys
-.BR v / m / f / r
-re\-open the patch, markers vs resolved, full\-file side\-by\-side, or
-the text report.
+.BR v
+(ask / preferred style),
+.BR p
+(patchpal\-style),
+.BR b
+(before/after RHEL),
+.BR d
+(hunk diffs),
+.BR h / u
+(single unified diffs),
+.BR m ,
+and
+.B r
+(text report).
 .TP
 .B progress
 Show backport progress (current HEAD, commits applied, next commit
@@ -417,15 +451,21 @@ and recreate Phase\ 5 outputs
 .RI ( patches/ ", " Omitted\-fixes ", " mr\-description.txt ).
 Session JIRA / Signed\-off\-by / CVE / Assisted\-by are applied to
 backport commits;
+.B Conflicts:
+path classifications are refreshed against each RHEL commit tree
+(so wording fixes such as
+.B kept RHEL
+apply without re\-resolving);
 .B redhat/configs
 commits always get
 .B Upstream status: RHEL\-only
 and a config\-only body (no preceding\-backport or bisectability text).
+.B isb regen
+and Parameters menu
+.B p
+share the same series\-base resolution and rewrite path.
 Useful after updating metadata without re\-running the cherry\-pick
 loop.
-Also available as hotkey
-.B p
-in the Parameters menu.
 Legacy
 .B \-\-regen
 is accepted as an alias.
@@ -488,12 +528,25 @@ Requires the
 .B claude
 CLI (Claude Code) and an EnMaaS API key (see
 .B ENMAAS KEY STORAGE ).
-If either is missing,
 .B isb
-prints a one-time warning and falls back to local heuristic analysis:
+finds
+.B claude
+on
+.BR PATH ,
+in
+.I ~/.local/bin
+or
+.IR ~/bin ,
+or via
+.BR CLAUDE_CLI .
+If the CLI or key is missing,
+.B isb
+prints a one-time warning and falls back to local heuristic analysis
+or the editor:
 .RS
 .nf
 ENMAAS_API_KEY / EnMaaS API key file not set. Falling back to simpler conflict notes.
+Claude Code CLI ('claude') not found in PATH or ~/.local/bin.
 .fi
 .RE
 .IP
@@ -548,7 +601,7 @@ hold the canonical copy if you prefer.
 Example key file setup:
 .RS
 .nf
-# Install Claude Code so `claude` is on PATH
+# Install Claude Code (PATH, ~/.local/bin, or CLAUDE_CLI)
 # Create an EnMaaS key from the P&GE EnMaaS portal (The Source)
 
 mkdir -p -m 700 ~/.config/api-keys
