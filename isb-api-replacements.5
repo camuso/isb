@@ -1,0 +1,224 @@
+.TH ISB\-API\-REPLACEMENTS 5 "December 2026" "isb" "File Formats"
+.SH NAME
+isb\-api\-replacements \- JSON rules for isb upstream\-to\-RHEL API filter and rewrite
+.SH SYNOPSIS
+.I <isb\-install\-dir>/api\-replacements.json
+.br
+.I ~/.config/isb/api\-replacements.json
+.SH DESCRIPTION
+.B isb
+loads API replacement rules from JSON to:
+.IP \(bu 2
+.B Phase 3 filter:
+omit upstream commits whose added lines call symbols that are not
+present under the RHEL tree's
+.IR include/ ;
+.IP \(bu 2
+.B Build\-time auto\-fix:
+when the compiler reports an implicit declaration of a known symbol,
+rewrite matching calls to RHEL\-compatible equivalents and
+.BR git\-add (1)
+the results.
+.PP
+A longer narrative with examples lives in the isb source tree as
+.I doc/api\-replacements.md
+(Markdown; clickable from the project
+.BR README ).
+.SH FILES
+.TP
+.I <isb\-install\-dir>/api\-replacements.json
+Baseline rules shipped with
+.BR isb .
+Do not edit; updated with each release.
+.TP
+.I ~/.config/isb/api\-replacements.json
+Optional per\-user overlay.
+Loaded after the baseline.
+New
+.B filter_symbols
+entries are appended;
+.B replacements
+entries for the same symbol name
+.B override
+the baseline.
+.SH FORMAT
+The file is a single JSON object.
+Keys whose names begin with
+.B _
+(for example
+.BR _comment ,
+.BR _format ,
+.BR _template )
+are ignored by the loader and may hold human documentation.
+.SS filter_symbols
+An array of C identifier strings.
+.PP
+During Phase 3, for each upstream commit,
+.B isb
+collects added diff lines.
+If any listed symbol appears as a substring of an added line
+.B and
+.B git grep
+does not find that symbol under RHEL
+.IR include/ ,
+the commit is omitted with a reason such as
+.BR "uses SYMBOL, which is not available in RHEL tree" .
+.PP
+Matching is not a full C parse; use distinctive names.
+If the symbol already exists in this RHEL's headers, the commit is not
+omitted for that reason.
+.SS replacements
+An object mapping each symbol name to a two\-element array:
+.PP
+.BI [ "replacement_template" , " regex_pattern " ]
+.PP
+.TP
+.I replacement_template
+Python
+.B str.format
+string.
+Supported placeholders:
+.BR {arg}
+(group 1, legacy),
+.BR {1} / {2} /...
+(numbered groups),
+.B {dev}
+(group 1 when at least two groups),
+.B {obj}
+(group 2 when at least two groups).
+.TP
+.I regex_pattern
+Python regular expression applied with
+.B re.subn
+to each candidate source file.
+Must define capturing groups consumed by the template.
+In JSON, backslashes in the regex string must be doubled
+so that a pattern parenthesis is written as two backslashes
+followed by an open parenthesis in the file.
+.PP
+Example: the shipped
+.B devm_kzalloc_obj
+rule rewrites:
+.PP
+.nf
+devm_kzalloc_obj(dev, *ipmi);
+.fi
+.PP
+to:
+.PP
+.nf
+devm_kzalloc(dev, sizeof(*ipmi), GFP_KERNEL);
+.fi
+.PP
+See the baseline
+.I api\-replacements.json
+for the exact template and regex strings.
+.SH BUILD\-TIME REWRITE BEHAVIOR
+On build failure,
+.B isb
+scans the log for lines of the form
+.PP
+.nf
+path/file.c:LINE:COL: error: implicit declaration of function 'SYMBOL'
+.fi
+.PP
+For each
+.B SYMBOL
+present in
+.BR replacements ,
+it rewrites:
+.IP \(bu 2
+every file named in those error lines, and
+.IP \(bu 2
+other files under those paths' directories (and up to two parent
+directories) that still contain the symbol
+.RB ( "git grep \-l" ).
+.PP
+This repairs treewide in\-scope conversions in one pass.
+Symbols listed in
+.B replacements
+are not rewritten by the compiler
+.B "did you mean"
+identifier swap (which would drop
+.B _obj
+and leave the wrong arity).
+.PP
+Rewrite is
+.B not
+applied prophylactically on every clean cherry\-pick; it runs when the
+build reports the missing declaration (for example host
+.B "make M="
+or a later brew failure if isb's build policy did not hit that file).
+.SH WRITING USER RULES
+Create
+.I ~/.config/isb/api\-replacements.json
+with only the symbols you need.
+Restart
+.B isb
+after edits (rules load at process start).
+.PP
+Prefer replacements that already exist on the oldest RHEL you target
+.RB ( devm_kzalloc ,
+.BR kzalloc ,
+.BR "devm_kcalloc" ,
+\&...).
+Avoid naive
+.B "[^)]+"
+patterns when arguments may contain nested parentheses.
+.PP
+Guide:
+.TP
+Omit pure “introduce missing API” treewides
+List the symbol under
+.BR filter_symbols .
+.TP
+Keep functional commits that also call the new API
+Prefer a
+.B replacements
+entry so build\-fix can adapt the call; omitting the whole commit
+would drop wanted hunks.
+.TP
+Filter\-only vs rewrite\-only
+A symbol may appear in either list alone.
+Filter\-only omits at classify and never auto\-rewrites.
+Rewrite\-only never omits at classify but can fix a failed build.
+.SH EXAMPLES
+.SS Single\-argument form
+.nf
+kzalloc_obj(*p)
+  ->  kzalloc(sizeof(*p), GFP_KERNEL)
+.fi
+.PP
+Uses template placeholder
+.B {arg}
+(capture group 1).
+.SS Device\-managed object form
+.nf
+devm_kzalloc_obj(dev, *ipmi)
+  ->  devm_kzalloc(dev, sizeof(*ipmi), GFP_KERNEL)
+.fi
+.PP
+Uses
+.B {dev}
+and
+.BR {obj} .
+.SS Device\-managed array form
+.nf
+devm_kzalloc_objs(dev, *p, n)
+  ->  devm_kcalloc(dev, n, sizeof(*p), GFP_KERNEL)
+.fi
+.PP
+Uses numbered placeholders
+.BR {1} , {2} , {3} .
+.PP
+Copy exact JSON strings from the shipped baseline or from
+.IR doc/api\-replacements.md .
+.SH SEE ALSO
+.BR isb (1),
+.BR git\-grep (1)
+.PP
+Narrative guide with full examples:
+.I doc/api\-replacements.md
+in the isb source tree (linked from the project README).
+.SH AUTHORS
+Tony Camuso <tcamuso@redhat.com>

@@ -1,6 +1,6 @@
 {
-    "_comment": "Upstream-to-RHEL API replacement rules for isb build-time auto-fix.",
-    "_format": "Each key is the upstream symbol name. Value is [replacement_template, regex_pattern].",
+    "_comment": "Upstream-to-RHEL API replacement rules for isb. Full docs: doc/api-replacements.md and man 5 isb-api-replacements.",
+    "_format": "Each replacements key is a symbol name. Value is [replacement_template, regex_pattern]. filter_symbols is a list of names for Phase 3 omit when missing from RHEL include/.",
     "_template": "Placeholders: {arg} = group 1 (legacy); {1},{2},... = capture groups; {dev}/{obj} = groups 1 and 2 for device-managed 2-arg forms.",
 
     "filter_symbols": [

@@ -10,12 +10,13 @@ out already-applied commits, and applies the remaining ones with
 RHEL-compliant commit messages suitable for merge requests.
 
 ## Features
-
 - **Automatic scope discovery** : given a subsystem path (e.g.
   `drivers/char/ipmi`), finds related source, headers, documentation,
   and device-tree binding paths.
+
 - **Divergence detection** : determines which upstream commits are already
   present in the RHEL tree and skips them.
+
 - **Conflict resolution** : four policies:
   - `ai` (Claude AI Rule) : Claude Code via EnMaaS resolves conflicts
     automatically, then presents a review menu (accept / redo in
@@ -26,17 +27,21 @@ RHEL-compliant commit messages suitable for merge requests.
     is available but Claude/EnMaaS is not)
   - `edit` : open conflicted files in your editor
   - `abort` : stop on any in-scope conflict
+
 - **Build testing** : after conflicts (or every commit / never — configurable),
   prepares the host-arch `.config` + `modules_prepare` when needed, then
   `make M=<subsystem>` in the toolbox. Failures are fail-closed so an
   unprepared tree cannot silently “pass.” Kconfig changes use a fuller
   mkmod-style validation.
+
 - **Tree-wide commit handling** : out-of-scope files touched by tree-wide
   commits are automatically excluded.
+
 - **Non-functional residual skip** : if conflict resolution leaves only
   comment/whitespace edits while upstream had real code changes, the
   commit is skipped (already present or unmergeable), not kept as a
   comment-only backport.
+
 - **Fixes: seek** : after KEEP/OMIT classification, isb searches upstream
   for commits that `Fixes:` a KEEP hash (same idea as review tools).
   Out-of-scope dependents are still listed in `Omitted-fixes` / the MR
@@ -46,6 +51,7 @@ RHEL-compliant commit messages suitable for merge requests.
   here so review tools do not flag a Missing Fix. Not backported --
   does not touch \<subsystem\>.” In-scope dependents that Phase 2
   missed are added to KEEP.
+
 - **Inapplicable omit** : before resolving conflicts, isb compares
   upstream functional +/- lines to RHEL ours/HEAD (and any clean staged
   merge). If nothing can land (no matching preimage, or additions
@@ -59,21 +65,25 @@ RHEL-compliant commit messages suitable for merge requests.
   left, isb omits with a clean `AI fix: …` explanation and amends any
   residual prior-commit repairs into HEAD so they are not lost on
   reset.
+
 - **Skip recommendation** : the pre-resolve missing-prereq gate and
   post-conflict AI analysis both recommend SKIP when many prerequisites
   are missing or hunks are kept-as-RHEL / dropped. The heuristic always
   wins over a mistaken AI ACCEPT. Menus highlight **SKIP RECOMMENDED**
   and offer `s` to omit into `Omitted-fixes`.
+
 - **Conflicts: only for real conflicts** : the `Conflicts:` stanza is
   written only when the cherry-pick actually conflicted with upstream.
   Clean applies (including Kconfig commits that run mkmod validation,
   or commits that only create a follow-up `redhat/configs` snippet)
   do not get a Conflicts stanza.
+
 - **Resolved-by / Assisted-by** : when there *was* a conflict,
   non-interactive isb AI ends `Conflicts:` with
   `  Resolved-by: isb/enmaas` or `  Resolved-by: isb/enmaas/<model>`
   when an agent ran. Interactive patchpal uses `Assisted-by: patchpal`
   (not Resolved-by). Manual in-scope editor resolutions omit both.
+
 - **New Kconfig detection** : Phase 3 parses each commit's Kconfig diff
   for newly added `config FOO` options. If `redhat/configs` has no
   matching `CONFIG_FOO` snippet, the keep entry is annotated and
@@ -86,6 +96,7 @@ RHEL-compliant commit messages suitable for merge requests.
   touches Kconfig (or creates a snippet) forces an mkmod-style
   validation: regenerate dist-configs, install the host-arch `.config`,
   run `prepare`/`modules_prepare`, then `make M=<subsystem>`.
+
 - **Extensible API replacement rules** : upstream-to-RHEL API mappings
   (e.g. `kzalloc_obj` -> `kzalloc(sizeof(...), GFP_KERNEL)`,
   `devm_kzalloc_obj(dev, *p)` -> `devm_kzalloc(dev, sizeof(*p), GFP_KERNEL)`)
@@ -93,9 +104,11 @@ RHEL-compliant commit messages suitable for merge requests.
   auto-fix build failures (rewriting every in-scope file that still
   calls the symbol). Rules live in `api-replacements.json` shipped with
   `isb`; users can add their own in `~/.config/isb/api-replacements.json`.
+
 - **Session persistence** : per-backport parameters are saved to
   `.backport/session.json` and reused across runs with an interactive
   single-keypress menu.
+
 - **User Config** : stable preferences live in
   `~/.config/isb/config.json` — conflict/build policy, editor, ailog,
   AI provider, API key path/env (never the raw secret), model
@@ -121,26 +134,32 @@ RHEL-compliant commit messages suitable for merge requests.
   Review keys (when shown): Accept / Edit / Redo / Skip;
   `v` / `p` / `b` / `d` / `h` / `u` / `m` / `r`. Conflicted files
   are snapshotted for Redo. Backport progress is `isb progress`.
+
 - **Resumable** : interrupted runs save progress and resume with
   `isb continue` (or plain `isb`). On resume — and after `isb reset` /
   interactive reset — you are offered a chance to review/edit
   `keep_commits.txt` before cherry-picking continues.
+
 - **Automatic commit-graph** : on first run, isb writes a git commit-graph
   for both the RHEL and upstream repos if one doesn't exist, dramatically
   speeding up ancestry walks (cherry-pick, merge-base, log) on large repos.
+
 - **Single-commit mode** : `isb pick HASH` cherry-picks one upstream commit
   with full conflict resolution and commit message formatting. Detects
   already-backported commits by searching the RHEL log for the upstream
   hash before cherry-picking.
+
 - **Commit-file mode** : `isb file PATH` uses a KEEP list from a file
   (`hash [subject]` per line, same as `keep_commits.txt`), skips
   Phase 2/3 and both menus, and starts cherry-pick immediately from
   the saved session. Does not rewrite `PATH` when it is already
   `keep_commits.txt`.
+
 - **Confirm KEEP list** : `isb confirm [PATH]` (or Parameters menu `v`)
   opens the KEEP/OMIT review after the list exists. Default path is
   session `keep_commits.txt`; missing default prompts for a path;
   a missing explicit path exits with a message.
+
 - **Regen** : `isb regen` (or Parameters menu `p`) rewrites series
   messages via format-patch → `reset --hard` base → `git am`, then
   recreates `patches/`, `Omitted-fixes`, and `mr-description.txt`.
@@ -148,9 +167,11 @@ RHEL-compliant commit messages suitable for merge requests.
   path classifications (e.g. `kept RHEL ...` wording) against each
   RHEL commit tree. `redhat/configs` commits keep
   `Upstream status: RHEL-only`.
+
 - **Skip → omit_commits.txt** : user skips prompt for a reason; automatic
   isb/AI omits (inapplicable, already applied, etc.) record their reason.
   Both rewrite `omit_commits.txt` (and trim `keep_commits.txt`) immediately.
+
 - **AI conflict explanation & build-fix** : `--ailog` (on by default) calls
   Claude Code via EnMaaS for two purposes:
   1. After every conflict resolution, generates a concise explanation of
@@ -162,6 +183,7 @@ RHEL-compliant commit messages suitable for merge requests.
      failing source, apply minimal fixes, and rebuild : retrying up to
      3 times before falling back to the manual menu.
   Disable with `--no-ailog`.
+
 - **Hunk-first missing prerequisites** : before resolving in-scope
   conflicts, isb parses `<<<<<<<` / `=======` / `>>>>>>>` hunks and
   blames the upstream parent for the **theirs** lines in each hunk
@@ -174,6 +196,7 @@ RHEL-compliant commit messages suitable for merge requests.
   single missing commit owns most of a file’s conflict lines, the UI
   marks it **likely blocked**. Per-hunk rankings are fed to Claude AI
   Rule resolve and `--ailog` explanation prompts.
+
 - **Reviewer-style conflict notes** : the Conflicts stanza in commit
   messages produces descriptions reviewers expect:
   - Dropped architecture hunks named explicitly
@@ -186,33 +209,43 @@ RHEL-compliant commit messages suitable for merge requests.
     (e.g. `kept RHEL return value capture`)
   - Ends with `  Resolved-by: isb/enmaas[/<model>]` for non-interactive
     isb AI; interactive patchpal gets `Assisted-by: patchpal` instead
+
 - **Commit review with omit toggle** : the interactive commit review
   page (`v` hotkey) shows previously omitted commits with a ✘ mark.
   Toggle any entry by number to restore it to the keep list.
+
 - **Commit exclusion** : `--skip HASH ...` excludes specific commits
   by hash prefix. User-skipped commits (from `--skip`, patchpal, or
   the review menu) are persisted across resets, so resetting to zero
   and replaying will still skip them. Restore via the commit review page.
+
 - **Graceful patchpal exit** : closing patchpal without saving presents
   Retry / Skip / Quit instead of killing the session. Skipped commits
   appear in the commit review page for later restoration.
+
 - **Dry-run mode** : `--dry-run` classifies and lists upstream commits
   without applying anything.
+
 - **Built-in help** : `isb help` shows a summary of all commands and
   options; `isb help <topic>` gives detailed help for any command or
   option (e.g. `isb help conflict-policy`).
 
 ## Requirements
-
 - Python 3.12+
+
 - Git
+
 - A RHEL or CentOS Stream kernel repository
+
 - An upstream Linux kernel repository
+
 - [toolbox](https://containertoolbx.org/) (required for build testing
   if not building natively, e.g. host OS differs from RHEL target).
   See **Toolbox path rules** below.
+
 - [patchpal](https://github.com/camuso/patchpal) (optional, for GUI
   conflict resolution; requires X11/Wayland display)
+
 - [Claude Code](https://code.claude.com/) CLI (`claude`) + an EnMaaS
   API key (optional, for AI conflict explanation via `--ailog`, Claude
   AI Rule conflict resolution via `--conflict-policy ai`, and AI
@@ -272,7 +305,6 @@ Manual setup:
 2. Create an EnMaaS API key from the EnMaaS / P&GE tooling portal
    (see the EnMaaS page on The Source).
 3. Either paste via Config (`C` → `k`), or write a key file:
-
    ```sh
    mkdir -p -m 700 ~/.config/api-keys
    read -sp "EnMaaS API key: " key && printf '%s\n' "$key" > ~/.config/api-keys/enmaas
@@ -284,7 +316,6 @@ Manual setup:
 isb can read the key from the file above **or** from the environment.
 Claude Code also expects Anthropic-compatible vars and the EnMaaS
 gateway URL. For the **current shell**:
-
 ```sh
 export ENMAAS_API_KEY="$(cat ~/.config/api-keys/enmaas)"
 export ANTHROPIC_AUTH_TOKEN="$ENMAAS_API_KEY"
@@ -313,13 +344,11 @@ Sonnet for fix by default).
 ## Installation
 
 Copy or symlink the script to a directory on your `$PATH`:
-
 ```sh
 ln -s "$PWD/isb" ~/bin/isb
 ```
 
 Install the man page:
-
 ```sh
 sudo cp isb.1 /usr/local/share/man/man1/
 ```
@@ -328,47 +357,34 @@ sudo cp isb.1 /usr/local/share/man/man1/
 
 Run from inside a RHEL kernel git repository. On first invocation, an
 interactive menu prompts for session parameters:
-
 ```sh
 cd ~/kernels/centos-10
 isb --dry-run
 ```
-
 Subsequent runs reuse the saved session:
-
 ```sh
 isb
 ```
-
 Pick a single upstream commit:
-
 ```sh
 isb pick a8aebe93a4938c0ca1941eeaae821738f869be3d
 ```
-
 Reset to an earlier backport commit and resume from there:
-
 ```sh
 isb reset abc123def456
 ```
-
 Override a session value for one run:
-
 ```sh
 isb --upstream-version v7.2
 ```
-
 Get help on any command or option:
-
 ```sh
 isb help                   # full summary
 isb help pick              # details on the pick command
 isb help conflict-policy   # details on conflict resolution options
 isb help ailog             # details on AI conflict explanation
 ```
-
 See `man isb` or `isb -h` for the full man page.
 
 ## License
-
 Copyright (c) Tony Camuso <tcamuso@redhat.com>
