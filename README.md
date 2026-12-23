@@ -87,11 +87,12 @@ RHEL-compliant commit messages suitable for merge requests.
   validation: regenerate dist-configs, install the host-arch `.config`,
   run `prepare`/`modules_prepare`, then `make M=<subsystem>`.
 - **Extensible API replacement rules** : upstream-to-RHEL API mappings
-  (e.g. `kzalloc_obj` -> `kzalloc(sizeof(...), GFP_KERNEL)`) are used to
-  filter commits during classification and auto-fix build errors. Rules
-  are loaded from `api-replacements.json` shipped with `isb`; users can
-  add their own in `~/.config/isb/api-replacements.json` without editing
-  the tool.
+  (e.g. `kzalloc_obj` -> `kzalloc(sizeof(...), GFP_KERNEL)`,
+  `devm_kzalloc_obj(dev, *p)` -> `devm_kzalloc(dev, sizeof(*p), GFP_KERNEL)`)
+  filter commits that only introduce APIs missing from RHEL, and
+  auto-fix build failures (rewriting every in-scope file that still
+  calls the symbol). Rules live in `api-replacements.json` shipped with
+  `isb`; users can add their own in `~/.config/isb/api-replacements.json`.
 - **Session persistence** : per-backport parameters are saved to
   `.backport/session.json` and reused across runs with an interactive
   single-keypress menu.

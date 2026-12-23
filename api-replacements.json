@@ -1,11 +1,14 @@
 {
     "_comment": "Upstream-to-RHEL API replacement rules for isb build-time auto-fix.",
     "_format": "Each key is the upstream symbol name. Value is [replacement_template, regex_pattern].",
-    "_template": "Use {arg} as placeholder for the captured argument in the replacement.",
+    "_template": "Placeholders: {arg} = group 1 (legacy); {1},{2},... = capture groups; {dev}/{obj} = groups 1 and 2 for device-managed 2-arg forms.",
 
     "filter_symbols": [
         "kmalloc_obj", "kzalloc_obj", "kcalloc_obj", "krealloc_obj",
-        "alloc_obj", "alloc_flex"
+        "alloc_obj", "alloc_flex",
+        "devm_kmalloc_obj", "devm_kzalloc_obj",
+        "devm_kmalloc_objs", "devm_kzalloc_objs",
+        "devm_kmalloc_flex", "devm_kzalloc_flex"
     ],
 
     "replacements": {
@@ -16,6 +19,23 @@
         "kcalloc_obj": ["kzalloc(sizeof({arg}), GFP_KERNEL)",
                         "kcalloc_obj\\(([^)]+)\\)"],
         "krealloc_obj": ["krealloc({arg}, sizeof(*({arg})), GFP_KERNEL)",
-                         "krealloc_obj\\(([^)]+)\\)"]
+                         "krealloc_obj\\(([^)]+)\\)"],
+
+        "devm_kzalloc_obj": [
+            "devm_kzalloc({dev}, sizeof({obj}), GFP_KERNEL)",
+            "devm_kzalloc_obj\\(([^,]+),\\s*([^)]+)\\)"
+        ],
+        "devm_kmalloc_obj": [
+            "devm_kmalloc({dev}, sizeof({obj}), GFP_KERNEL)",
+            "devm_kmalloc_obj\\(([^,]+),\\s*([^)]+)\\)"
+        ],
+        "devm_kzalloc_objs": [
+            "devm_kcalloc({1}, {3}, sizeof({2}), GFP_KERNEL)",
+            "devm_kzalloc_objs\\(([^,]+),\\s*([^,]+),\\s*([^)]+)\\)"
+        ],
+        "devm_kmalloc_objs": [
+            "devm_kmalloc_array({1}, {3}, sizeof({2}), GFP_KERNEL)",
+            "devm_kmalloc_objs\\(([^,]+),\\s*([^,]+),\\s*([^)]+)\\)"
+        ]
     }
 }

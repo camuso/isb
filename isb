@@ -9526,43 +9526,129 @@ def _extract_failing_files(build_output):
 # API_REPLACEMENTS is loaded from api-replacements.json at startup.
 
 
-def try_fix_missing_api(build_output, rhel_repo):
-    """If build failed due to a known missing API, fix the source in-place.
-    Returns (fixed: bool, notes: list[str])."""
-    fixes_applied = []
+def _api_replacement_replacer(replacement_tpl):
+    """Build a re.sub callback for an API replacement template.
 
-    for line in build_output.split("\n"):
-        m = re.search(r"(\S+\.c):(\d+):\d+: error:.*implicit declaration of "
-                      r"function ['\u2018](\w+)['\u2019]", line)
-        if not m:
-            continue
-        filepath, lineno, symbol = m.group(1), int(m.group(2)), m.group(3)
-        if symbol not in API_REPLACEMENTS:
-            continue
+    Supports ``{arg}`` (group 1, legacy), numbered ``{1}``/``{2}``/...,
+    and ``{dev}``/``{obj}`` aliases for 2-arg device-managed forms.
+    """
+    def replacer(match):
+        kw = {}
+        n = match.lastindex or 0
+        for i in range(1, n + 1):
+            kw[str(i)] = match.group(i)
+        if n >= 1:
+            kw["arg"] = match.group(1)
+        if n >= 2:
+            kw["dev"] = match.group(1)
+            kw["obj"] = match.group(2)
+        return replacement_tpl.format(**kw)
+    return replacer
 
-        replacement_tpl, pattern = API_REPLACEMENTS[symbol]
-        # filepath from compiler is relative to repo root
+
+def _rewrite_api_symbol_in_tree(rhel_repo, symbol, *, prefer_paths=None):
+    """Rewrite all calls to *symbol* under *rhel_repo*.
+
+    *prefer_paths* (relpaths from the compiler log) are always included.
+    ``git grep -l`` is scoped to those files' directories (and parents up
+    to two levels) so a treewide in-scope conversion is rewritten in
+    one pass without walking the whole kernel tree.
+    """
+    if symbol not in API_REPLACEMENTS:
+        return []
+    replacement_tpl, pattern = API_REPLACEMENTS[symbol]
+    replacer = _api_replacement_replacer(replacement_tpl)
+    notes = []
+    seen = set()
+
+    candidates = []
+    for p in prefer_paths or []:
+        if p and p not in seen:
+            candidates.append(p)
+            seen.add(p)
+
+    # Scope the grep to dirs of failing files (and their parents) so
+    # sibling conversions in the same subsystem are fixed together.
+    pathspecs = set()
+    for p in prefer_paths or []:
+        d = os.path.dirname(p)
+        for _ in range(3):
+            if not d or d == ".":
+                break
+            pathspecs.add(d)
+            d = os.path.dirname(d)
+    if not pathspecs:
+        pathspecs.add(".")
+    grepcmd = (
+        f"grep -l {shlex.quote(symbol)} -- "
+        + " ".join(shlex.quote(ps) for ps in sorted(pathspecs))
+    )
+    gr = git(grepcmd, cwd=rhel_repo, check=False)
+    if gr.returncode == 0:
+        for p in gr.stdout.splitlines():
+            p = p.strip()
+            if p and p not in seen:
+                candidates.append(p)
+                seen.add(p)
+
+    for filepath in candidates:
         full_path = os.path.join(rhel_repo, filepath)
         if not os.path.isfile(full_path):
             continue
-
-        with open(full_path) as fh:
-            content = fh.read()
-
-        def replacer(match):
-            arg = match.group(1)
-            return replacement_tpl.format(arg=arg)
-
+        try:
+            with open(full_path, encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except OSError:
+            continue
         new_content, count = re.subn(pattern, replacer, content)
-        if count > 0:
-            with open(full_path, "w") as fh:
+        if count <= 0 or new_content == content:
+            continue
+        try:
+            with open(full_path, "w", encoding="utf-8") as fh:
                 fh.write(new_content)
-            git(f"add {filepath}", cwd=rhel_repo, check=False)
-            fixes_applied.append(
-                f"{filepath}: replaced {count} {symbol}() call(s) with "
-                f"RHEL-compatible equivalent"
-            )
+        except OSError:
+            continue
+        git(f"add -- {shlex.quote(filepath)}", cwd=rhel_repo, check=False)
+        notes.append(
+            f"{filepath}: replaced {count} {symbol}() call(s) with "
+            f"RHEL-compatible equivalent"
+        )
+    return notes
 
+
+def try_fix_missing_api(build_output, rhel_repo):
+    """If build failed due to a known missing API, fix the source in-place.
+
+    When a known symbol is missing, rewrite it in every file that still
+    calls it (treewide conversions often span many files).  Returns
+    ``(fixed: bool, notes: list[str])``.
+    """
+    if not build_output:
+        return False, []
+
+    # Collect (symbol -> error filepaths) from the compiler log.
+    by_symbol = {}
+    for line in build_output.split("\n"):
+        m = re.search(
+            r"(\S+\.[ch]):(\d+):\d+: error:.*implicit declaration of "
+            r"function ['\u2018](\w+)['\u2019]",
+            line,
+        )
+        if not m:
+            continue
+        filepath, symbol = m.group(1), m.group(3)
+        if symbol not in API_REPLACEMENTS:
+            continue
+        by_symbol.setdefault(symbol, [])
+        if filepath not in by_symbol[symbol]:
+            by_symbol[symbol].append(filepath)
+
+    fixes_applied = []
+    for symbol, paths in by_symbol.items():
+        fixes_applied.extend(
+            _rewrite_api_symbol_in_tree(
+                rhel_repo, symbol, prefer_paths=paths)
+        )
     return bool(fixes_applied), fixes_applied
 
 
@@ -9595,6 +9681,10 @@ def try_fix_did_you_mean(build_output, rhel_repo):
         wrong = m.group(3) or m.group(4)
         right = m.group(5)
         if not wrong or not right or wrong == right:
+            continue
+        # Prefer api-replacements.json rewrite (correct arity) over a
+        # bare identifier swap like devm_kzalloc_obj -> devm_kzalloc.
+        if wrong in API_REPLACEMENTS:
             continue
         key = (filepath, wrong, right)
         if key in seen:
