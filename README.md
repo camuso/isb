@@ -307,7 +307,8 @@ Manual setup:
 3. Either paste via Config (`C` → `k`), or write a key file:
    ```sh
    mkdir -p -m 700 ~/.config/api-keys
-   read -sp "EnMaaS API key: " key && printf '%s\n' "$key" > ~/.config/api-keys/enmaas
+   read -sp "EnMaaS API key: " key && \
+     printf '%s\n' "$key" > ~/.config/api-keys/enmaas
    chmod 600 ~/.config/api-keys/enmaas
    ```
 
