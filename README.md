@@ -9,6 +9,64 @@ bindings), finds the divergence point between upstream and RHEL, filters
 out already-applied commits, and applies the remaining ones with
 RHEL-compliant commit messages suitable for merge requests.
 
+## Installation
+
+```sh
+git clone https://gitlab.cee.redhat.com/tcamuso/isb.git $HOME/isb
+```
+
+Add the cloned isb directory to a directory on your `$PATH` and add that
+to ~/.bashrc.
+```sh
+export PATH="$PATH:$HOME/isb"
+```
+
+Install the man pages:
+```sh
+sudo cp ~/isb/isb.1 /usr/local/share/man/man1/
+sudo cp ~/isb/isb-api-replacements.5 /usr/local/share/man/man5/
+```
+
+Invoke the man pages.
+
+```sh
+man isb
+man 5 isb-api-replacements
+```
+
+## Usage
+
+Run from inside a RHEL kernel git repository. On first invocation, an
+interactive menu prompts for session parameters:
+```sh
+cd ~/kernels/centos-10
+isb --dry-run
+```
+Subsequent runs reuse the saved session:
+```sh
+isb
+```
+Pick a single upstream commit:
+```sh
+isb pick a8aebe93a4938c0ca1941eeaae821738f869be3d
+```
+Reset to an earlier backport commit and resume from there:
+```sh
+isb reset abc123def456
+```
+Override a session value for one run:
+```sh
+isb --upstream-version v7.2
+```
+Get help on any command or option:
+```sh
+isb help                   # full summary
+isb help pick              # details on the pick command
+isb help conflict-policy   # details on conflict resolution options
+isb help ailog             # details on AI conflict explanation
+```
+See `man isb` or `isb -h` for the full man page.
+
 ## Features
 - **Automatic scope discovery** : given a subsystem path (e.g.
   `drivers/char/ipmi`), finds related source, headers, documentation,
@@ -341,51 +399,6 @@ Model preference lists (analysis vs fix) are edited in Config (`m` / `f`).
 isb picks the first listed model present in EnMaaS `/v1/models` when
 reachable, otherwise the first configured preference (Opus for analysis,
 Sonnet for fix by default).
-
-## Installation
-
-Copy or symlink the script to a directory on your `$PATH`:
-```sh
-ln -s "$PWD/isb" ~/bin/isb
-```
-
-Install the man page:
-```sh
-sudo cp isb.1 /usr/local/share/man/man1/
-```
-
-## Usage
-
-Run from inside a RHEL kernel git repository. On first invocation, an
-interactive menu prompts for session parameters:
-```sh
-cd ~/kernels/centos-10
-isb --dry-run
-```
-Subsequent runs reuse the saved session:
-```sh
-isb
-```
-Pick a single upstream commit:
-```sh
-isb pick a8aebe93a4938c0ca1941eeaae821738f869be3d
-```
-Reset to an earlier backport commit and resume from there:
-```sh
-isb reset abc123def456
-```
-Override a session value for one run:
-```sh
-isb --upstream-version v7.2
-```
-Get help on any command or option:
-```sh
-isb help                   # full summary
-isb help pick              # details on the pick command
-isb help conflict-policy   # details on conflict resolution options
-isb help ailog             # details on AI conflict explanation
-```
-See `man isb` or `isb -h` for the full man page.
 
 ## License
 Copyright (c) Tony Camuso <tcamuso@redhat.com>
